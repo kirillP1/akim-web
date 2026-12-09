@@ -1,0 +1,39 @@
+{
+  "name": "akim-web",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Ветка — децентрализованные комментарии на Nostr с сетью доверия и доказательством работы",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kirillP1/akim-web.git"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "node test/e2e/run.mjs && node test/e2e/trust.mjs",
+    "test:shots": "node scripts/screenshots.mjs",
+    "verify": "npm run typecheck && npm run test && npm run build"
+  },
+  "dependencies": {
+    "@noble/curves": "^2.5.0",
+    "@noble/hashes": "^2.5.0",
+    "@scure/base": "^2.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "@types/ws": "^8.18.2",
+    "@vitest/coverage-v8": "^3.2.7",
+    "fake-indexeddb": "^6.2.9",
+    "happy-dom": "^21.0.4",
+    "playwright": "^1.65.2",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.8",
+    "vitest": "^3.2.7",
+    "ws": "^8.23.1"
+  }
+}

@@ -2,4 +2,10 @@
 .idea/
 __pycache__/
 node_modules/
+dist/
 .DS_Store
+
+# Артефакты прогонов
+test/screenshots/*.png
+test/e2e/*.png
+coverage/

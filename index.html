@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <meta name="description" content="Ветка — децентрализованные комментарии на протоколе Nostr. Читают все, пишут владельцы ключей.">
+    <title>Ветка — децентрализованные комментарии на Nostr</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23241a3d'/%3E%3Ctext x='16' y='23' font-size='19' text-anchor='middle' fill='%23c4b4ff'%3E%E2%8C%98%3C/text%3E%3C/svg%3E">
+</head>
+<body>
+    <a class="skip-link" href="#app">К содержимому</a>
+
+    <header class="site-header">
+        <div class="shell header-inner">
+            <a class="brand" href="#/"><span class="brand-mark" aria-hidden="true">⌘</span> Ветка</a>
+            <nav aria-label="Основная навигация">
+                <a class="home-link" href="#/">Обсуждения</a>
+                <button class="button secondary relay-button" id="relay-button" type="button" data-open="relays">
+                    <span class="relay-dot" id="relay-dot" data-status="idle" aria-hidden="true"></span>
+                    <span id="relay-count">Релеи</span>
+                </button>
+                <button class="button primary" id="profile-button" type="button" data-open="login">Войти по ключу</button>
+                <a class="button secondary" id="profile-link" href="#/profile" hidden>Мой профиль</a>
+            </nav>
+        </div>
+    </header>
+
+    <main class="shell" id="app"></main>
+
+    <footer class="shell site-footer">
+        <span>Ветка · комментарии на протоколе Nostr</span>
+        <span><a href="#/about">Как это работает</a> · <a href="#/">К обсуждениям ↑</a></span>
+    </footer>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+    <dialog id="login" aria-labelledby="login-title">
+        <form method="dialog" class="dialog-close"><button class="quiet" aria-label="Закрыть">×</button></form>
+        <h2 id="login-title">Вход по ключу</h2>
+        <p>Ключ — это ваша учётная запись. Он не хранится на сервере: подпись проверяется математикой, а не чьим-то согласием.</p>
+
+        <div class="tabs" role="tablist" aria-label="Способ входа">
+            <button class="tab is-active" type="button" role="tab" aria-selected="true" data-tab="existing">У меня есть ключ</button>
+            <button class="tab" type="button" role="tab" aria-selected="false" data-tab="create">Создать ключ</button>
+        </div>
+
+        <form id="login-form" data-panel="existing">
+            <label for="login-key">Секретный ключ (nsec…) или 64 hex-символа</label>
+            <input class="wide" id="login-key" name="key" autocomplete="off" spellcheck="false" placeholder="nsec1…" required>
+            <small>Ключ передаётся только вашему браузеру и никуда не отправляется.</small>
+            <div class="row profile-actions">
+                <button class="button primary" type="submit">Войти</button>
+                <button class="quiet" type="button" data-open="restore" id="restore-link" hidden>Открыть сохранённую копию</button>
+            </div>
+        </form>
+
+        <form id="create-form" data-panel="create" hidden>
+            <label for="create-name">Имя или псевдоним</label>
+            <input class="wide" id="create-name" name="name" maxlength="32" autocomplete="nickname" required>
+            <label for="create-about">О себе</label>
+            <textarea id="create-about" name="about" maxlength="500" placeholder="Коротко о себе"></textarea>
+            <div class="row profile-actions">
+                <button class="button primary" type="submit">Создать ключ и войти</button>
+            </div>
+        </form>
+
+        <div id="new-key-panel" hidden>
+            <h3>Сохраните секретный ключ</h3>
+            <p class="warning">Это единственная копия. Кто владеет ключом — владеет профилем. Восстановить доступ иначе невозможно.</p>
+            <code class="key-display" id="new-key-value"></code>
+            <div class="row">
+                <button class="button secondary" type="button" id="copy-key">Скопировать ключ</button>
+                <button class="button secondary" type="button" id="download-key">Скачать файл</button>
+            </div>
+            <label class="checkbox-row" for="key-saved">
+                <input type="checkbox" id="key-saved"> Я сохранил ключ в надёжном месте
+            </label>
+            <div class="row">
+                <button class="button primary" type="button" id="finish-login" disabled>Продолжить</button>
+            </div>
+        </div>
+
+        <form id="restore-form" hidden>
+            <h3>Сохранённая копия ключа</h3>
+            <p class="hint">Введите пароль, которым вы зашифровали ключ в этом браузере.</p>
+            <label for="restore-password">Пароль</label>
+            <input class="wide" id="restore-password" name="password" type="password" autocomplete="current-password" required>
+            <div class="row profile-actions">
+                <button class="button primary" type="submit">Восстановить ключ</button>
+                <button class="quiet" type="button" data-open="login">Назад</button>
+            </div>
+        </form>
+    </dialog>
+
+    <dialog id="profile" aria-labelledby="profile-dialog-title">
+        <form method="dialog" class="dialog-close"><button class="quiet" aria-label="Закрыть">×</button></form>
+        <h2 id="profile-dialog-title">Мой профиль</h2>
+        <form id="profile-form">
+            <label for="profile-name">Имя или псевдоним</label>
+            <input class="wide" id="profile-name" name="displayName" autocomplete="nickname" maxlength="32" required>
+            <label for="profile-bio">О себе</label>
+            <textarea id="profile-bio" name="bio" maxlength="500" placeholder="Коротко о себе"></textarea>
+            <h3>Безопасность ключа</h3>
+            <p class="hint">Сохраните зашифрованную копию ключа в этом браузере, чтобы не вводить nsec каждый раз.</p>
+            <label for="profile-password">Пароль для локальной копии</label>
+            <input class="wide" id="profile-password" name="password" type="password" minlength="8" autocomplete="new-password" placeholder="Минимум 8 символов">
+            <div class="row profile-actions">
+                <button class="button primary" type="submit">Сохранить профиль</button>
+                <button class="button secondary" id="save-key" type="button">Сохранить ключ в браузере</button>
+                <button class="quiet" id="profile-logout" type="button">Выйти</button>
+            </div>
+        </form>
+    </dialog>
+
+    <dialog id="new-topic" aria-labelledby="new-topic-title">
+        <form method="dialog" class="dialog-close"><button class="quiet" aria-label="Закрыть">×</button></form>
+        <h2 id="new-topic-title">Открыть обсуждение</h2>
+        <p>Тема — это ссылка на обсуждаемый объект. Одна ссылка — одно обсуждение во всей сети.</p>
+        <form id="new-topic-form">
+            <label for="topic-target">Ссылка на источник</label>
+            <input class="wide" id="topic-target" name="target" type="url" placeholder="https://…" maxlength="2048" required aria-describedby="topic-target-help">
+            <small id="topic-target-help">Полный адрес страницы, статьи или видео.</small>
+            <label for="topic-title">Заголовок (необязательно)</label>
+            <input class="wide" id="topic-title" name="title" maxlength="100" placeholder="О чём это">
+            <div class="row filter-actions">
+                <button class="button primary" type="submit">Открыть</button>
+            </div>
+        </form>
+    </dialog>
+
+    <dialog id="filters" aria-labelledby="filters-title">
+        <form method="dialog" class="dialog-close"><button class="quiet" aria-label="Закрыть">×</button></form>
+        <h2 id="filters-title">Сортировка комментариев</h2>
+        <form id="filter-form">
+            <label for="sort">Порядок в каждой ветке</label>
+            <select id="sort" name="sort">
+                <option value="trust">По доверию и работе</option>
+                <option value="newest">Сначала новые</option>
+                <option value="oldest">Сначала старые</option>
+                <option value="work">По доказательству работы</option>
+            </select>
+            <label class="checkbox-row" for="hide-untrusted">
+                <input type="checkbox" id="hide-untrusted" name="hideUntrusted"> Скрывать комментарии вне сети доверия
+            </label>
+            <div class="row filter-actions">
+                <button class="button primary" type="submit">Применить</button>
+                <button class="button secondary" id="reset-filters" type="button">Сбросить</button>
+            </div>
+        </form>
+    </dialog>
+
+    <dialog id="relays" aria-labelledby="relays-title">
+        <form method="dialog" class="dialog-close"><button class="quiet" aria-label="Закрыть">×</button></form>
+        <h2 id="relays-title">Релеи</h2>
+        <p>Релеи хранят и раздают события. Чем их больше, тем сложнее цензурировать обсуждение.</p>
+        <ul class="relay-list" id="relay-list"></ul>
+        <form id="relay-form" class="row">
+            <input class="wide" id="relay-url" name="url" placeholder="wss://relay.example" spellcheck="false">
+            <button class="button primary" type="submit">Добавить</button>
+        </form>
+        <div class="row filter-actions">
+            <button class="button secondary" type="button" id="reset-relays">Вернуть стандартные</button>
+        </div>
+    </dialog>
+
+    <dialog id="trust" aria-labelledby="trust-title">
+        <form method="dialog" class="dialog-close"><button class="quiet" aria-label="Закрыть">×</button></form>
+        <h2 id="trust-title">Сеть доверия</h2>
+        <div id="trust-body"></div>
+    </dialog>
+
+    <script type="module" src="/src/main.ts"></script>
+</body>
+</html>
