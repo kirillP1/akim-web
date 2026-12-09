@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Ветка — клиент комментариев</title>
+    <link rel="stylesheet" href="css_1.css">
+    <script src="AK_WEB_1.js" defer></script>
+</head>
+<body>
+    <header class="site-header">
+        <div class="shell header-inner">
+            <a class="brand" href="#/"><span class="brand-mark" aria-hidden="true">⌘</span> Ветка</a>
+            <nav aria-label="Основная навигация">
+                <a class="home-link" href="#/">Главная</a>
+                <button class="button primary" id="profile-button" type="button" data-open="profile">Регистрация</button>
+                <a class="button primary" id="profile-link" href="#/profile" hidden>Мой профиль</a>
+            </nav>
+        </div>
+    </header>
+    <main class="shell" id="app"></main>
+    <footer class="shell site-footer"><a href="#/">Ветка</a><a href="#/">К обсуждениям ↑</a></footer>
+    <div class="toast" id="toast" role="status"></div>
+
+    <dialog id="profile" aria-labelledby="profile-title">
+        <form method="dialog" class="dialog-close"><button class="quiet" aria-label="Закрыть">×</button></form>
+        <h2 id="profile-title">Создать профиль</h2>
+        <p>Это имя будет видно рядом с вашими комментариями.</p>
+        <form id="profile-form">
+            <label for="profile-name">Имя или псевдоним</label>
+            <input class="wide" id="profile-name" name="displayName" autocomplete="nickname" maxlength="32" required>
+            <label class="profile-actions" for="profile-bio">О себе</label>
+            <textarea id="profile-bio" name="bio" maxlength="500" placeholder="Коротко о себе"></textarea>
+            <div class="row profile-actions">
+                <button class="button primary" id="profile-submit" type="submit">Зарегистрироваться</button>
+            </div>
+        </form>
+    </dialog>
+    <dialog id="new-topic" aria-labelledby="new-topic-title">
+        <form method="dialog" class="dialog-close"><button class="quiet" aria-label="Закрыть">×</button></form>
+        <h2 id="new-topic-title">Создать обсуждение</h2>
+        <form class="details" id="new-topic-form">
+            <div>
+                <label for="topic-name">Название</label>
+                <input class="wide" id="topic-name" name="title" maxlength="100" required>
+            </div>
+            <div>
+                <label for="topic-target">Ссылка на источник</label>
+                <input class="wide" id="topic-target" name="target" type="url" placeholder="https://…" maxlength="2048" required aria-describedby="topic-target-help">
+                <small id="topic-target-help">Полный адрес страницы, статьи или видео.</small>
+            </div>
+            <div>
+                <label for="topic-description">Описание</label>
+                <textarea id="topic-description" name="description" maxlength="1000"></textarea>
+            </div>
+            <button class="button primary" type="submit">Создать обсуждение</button>
+        </form>
+    </dialog>
+    <dialog id="filters" aria-labelledby="filters-title">
+        <form method="dialog" class="dialog-close"><button class="quiet" aria-label="Закрыть">×</button></form>
+        <h2 id="filters-title">Сортировка комментариев</h2>
+        <form id="filter-form">
+            <label for="sort">Порядок в каждой ветке</label>
+            <select id="sort" name="sort">
+                <option value="oldest">Сначала старые</option>
+                <option value="newest">Сначала новые</option>
+            </select>
+            <div class="row filter-actions"><button class="button primary" type="submit">Применить</button>
+                <button class="button secondary" id="reset-filters" type="button">Сбросить</button></div>
+        </form>
+    </dialog>
+</body>
+</html>
