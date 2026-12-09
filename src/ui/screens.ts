@@ -324,7 +324,10 @@ export function renderComment(ctx: ServerContext, view: CommentView, topic: Topi
     const name = authorName(ctx, view.event.pubkey);
     const session = ctx.session.session;
     const isOwn = session?.keyPair.publicKey === view.event.pubkey;
-    const lowWork = !view.admission.accepted;
+    // Без входа сеть доверия не построена: доверия нет ни у кого, и помечать
+    // каждого «неизвестным» с недостаточной работой было бы нечестно и шумно.
+    const trustKnown = Boolean(ctx.store.root);
+    const lowWork = trustKnown && !view.admission.accepted;
     const followHref = normaliseTopicUrl(view.parsed.topic)?.id ?? view.parsed.topic;
 
     return `
@@ -334,7 +337,7 @@ export function renderComment(ctx: ServerContext, view: CommentView, topic: Topi
                     <div class="comment-head">
                         <span class="avatar" aria-hidden="true">${escapeHtml(initial(name))}</span>
                         <strong>${escapeHtml(name)}</strong>
-                        ${badge(view.standing.tier)}
+                        ${trustKnown ? badge(view.standing.tier) : ''}
                         ${view.difficulty > 0 ? `<span class="badge work" title="Доказательство работы (NIP-13)">⛏ ${view.difficulty} бит</span>` : ''}
                         ${lowWork ? `<span class="badge" data-tier="weak" title="Автор не набрал работу, которую требует ваш уровень доверия">мало работы</span>` : ''}
                     </div>

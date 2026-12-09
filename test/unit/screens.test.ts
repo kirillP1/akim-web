@@ -86,6 +86,48 @@ describe('экраны рендерятся без исключений', () => 
     expect(evil === null || !renderTopic(ctx, evil).includes('<script>alert')).toBe(true);
   });
 
+  it('без входа уровни доверия не показываются', () => {
+    const ctx = context();
+    const topic = normaliseTopicUrl('https://example.com/a')!;
+    const id = 'd'.repeat(64);
+    const view: CommentView = {
+      event: { id, pubkey: 'a'.repeat(64), created_at: 1, kind: 1111, tags: [], content: 'текст', sig: 'b'.repeat(128) },
+      parsed: { id, pubkey: 'a'.repeat(64), createdAt: 1, content: 'текст', parentId: null, parentPubkey: null, topic: topic.id, topicKind: 'web', title: null },
+      difficulty: 8,
+      required: 20,
+      standing: { trust: 0, distance: -1, tier: 'unknown' },
+      admission: { accepted: false, difficulty: 8, required: 20, reason: 'insufficient-work' },
+      score: 0,
+      replies: [],
+    };
+    const html = renderCommentList(ctx, [view], topic);
+    expect(html).not.toContain('неизвестный');
+    expect(html).not.toContain('мало работы');
+    // Работа всё равно видна: это факт о событии, а не оценка доверия.
+    expect(html).toContain('8 бит');
+  });
+
+  it('со входом уровни доверия и пометки возвращаются', () => {
+    const ctx = context();
+    const created = ctx.session.create({ name: 'Я', about: '' });
+    ctx.store.setRoot(created.keyPair.publicKey);
+    const topic = normaliseTopicUrl('https://example.com/a')!;
+    const id = 'e'.repeat(64);
+    const view: CommentView = {
+      event: { id, pubkey: 'a'.repeat(64), created_at: 1, kind: 1111, tags: [], content: 'текст', sig: 'b'.repeat(128) },
+      parsed: { id, pubkey: 'a'.repeat(64), createdAt: 1, content: 'текст', parentId: null, parentPubkey: null, topic: topic.id, topicKind: 'web', title: null },
+      difficulty: 4,
+      required: 20,
+      standing: { trust: 0, distance: -1, tier: 'unknown' },
+      admission: { accepted: false, difficulty: 4, required: 20, reason: 'insufficient-work' },
+      score: 0,
+      replies: [],
+    };
+    const html = renderCommentList(ctx, [view], topic);
+    expect(html).toContain('неизвестный');
+    expect(html).toContain('мало работы');
+  });
+
   it('обрезает дерево по бюджету, сохраняя структуру', () => {
     const topic = normaliseTopicUrl('https://example.com/a')!;
     const view = (id: string, replies: ReturnType<typeof sliceTree> = []): CommentView => ({
