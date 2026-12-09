@@ -141,18 +141,15 @@ try {
   await friendPage.waitForSelector('#comment-count:text-is("1")', { timeout: 60000 });
   check('другой ключ опубликовал комментарий', true);
 
-  // Я открываю ту же тему: комментарий виден, но автор — незнакомец.
+  // Я открываю ту же тему: комментарий виден, но сеть доверия ещё не построена —
+  // уровней доверия нет, работа видна как факт о событии.
   await page.goto(`http://localhost:${PORT}/#/thread/${encodeURIComponent(topic)}`);
   await page.waitForFunction(() => document.querySelector('#comment-count')?.textContent === '1', { timeout: 30000 });
   const beforeText = (await page.textContent('.comment')) ?? '';
-  check('автор до подписки — незнакомец', beforeText.includes('неизвестный'), beforeText.slice(0, 80));
-  check('до подписки комментарий помечен как слабый', beforeText.includes('мало работы'));
-
-  const beforeRequired = await page.evaluate(() => {
-    const el = document.querySelector('.comment-note');
-    return el?.textContent ?? '';
-  });
-  check('показана требуемая работа для незнакомца', beforeRequired.includes('20 бит'), beforeRequired);
+  check('без входа имя автора видно', beforeText.includes('Друг'), beforeText.slice(0, 80));
+  check('без входа уровень доверия не показан', !beforeText.includes('неизвестный'), beforeText.slice(0, 80));
+  check('без входа нет пометки о недостаточной работе', !beforeText.includes('мало работы'));
+  check('работа показана как факт о событии', /⛏\s*\d+\s*бит/.test(beforeText.replace(/\s+/g, ' ')), beforeText.slice(0, 80));
 
   // Вхожу своим ключом и подписываюсь на друга.
   await page.click('#profile-button');
@@ -179,6 +176,7 @@ try {
   const afterText = (await page.textContent('.comment')) ?? '';
   check('после подписки автор — доверенный', afterText.includes('доверенный'));
   check('пометка «мало работы» исчезла', !afterText.includes('мало работы'));
+  check('требование для доверенного — минимальные 8 бит', afterText.includes('8 бит'), afterText.replace(/\s+/g, ' ').slice(0, 120));
 
   // Требование к работе проверяем через композер: у доверенного автора подсказка короче.
   const hint = (await page.textContent('#compose-identity')) ?? '';
