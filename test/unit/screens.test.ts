@@ -4,13 +4,16 @@ import { normaliseTopicUrl } from '../../src/lib/topic';
 import { SessionManager } from '../../src/state/session';
 import { Store } from '../../src/state/store';
 import {
+  countTree,
   renderAbout,
   renderCommentList,
   renderHome,
   renderProfile,
   renderTopic,
   renderTrust,
+  sliceTree,
 } from '../../src/ui/screens';
+import type { CommentView } from '../../src/state/store';
 import type { ServerContext } from '../../src/ui/context';
 
 function context(): ServerContext {
@@ -81,5 +84,68 @@ describe('экраны рендерятся без исключений', () => 
     const evil = normaliseTopicUrl('https://example.com/<script>alert(1)</script>');
     // Некорректная ссылка не должна стать темой вовсе.
     expect(evil === null || !renderTopic(ctx, evil).includes('<script>alert')).toBe(true);
+  });
+
+  it('обрезает дерево по бюджету, сохраняя структуру', () => {
+    const topic = normaliseTopicUrl('https://example.com/a')!;
+    const view = (id: string, replies: ReturnType<typeof sliceTree> = []): CommentView => ({
+      event: {
+        id: id.padEnd(64, '0'),
+        pubkey: 'a'.repeat(64),
+        created_at: 1,
+        kind: 1111,
+        tags: [['I', topic.id]],
+        content: `текст ${id}`,
+        sig: 'b'.repeat(128),
+      },
+      parsed: {
+        id: id.padEnd(64, '0'),
+        pubkey: 'a'.repeat(64),
+        createdAt: 1,
+        content: `текст ${id}`,
+        parentId: null,
+        parentPubkey: null,
+        topic: topic.id,
+        topicKind: 'web',
+        title: null,
+      },
+      difficulty: 0,
+      required: 8,
+      standing: { trust: 0, distance: -1, tier: 'unknown' },
+      admission: { accepted: false, difficulty: 0, required: 8, reason: 'no-work' },
+      score: 0,
+      replies,
+    });
+
+    const tree = [view('one', [view('one-a', [view('one-a-1')])]), view('two'), view('three')];
+    expect(countTree(tree)).toBe(5);
+    expect(countTree(sliceTree(tree, 2))).toBe(2);
+    expect(countTree(sliceTree(tree, 3))).toBe(3);
+    // Обход в глубину: при бюджете 2 попадают родитель и его первый ответ,
+    // но не ответ на ответ — и ни один ответ не появляется без родителя.
+    const sliced = sliceTree(tree, 2);
+    expect(sliced).toHaveLength(1);
+    expect(sliced[0]?.replies).toHaveLength(1);
+    expect(sliced[0]?.replies[0]?.replies).toHaveLength(0);
+    expect(countTree(sliceTree(tree, Infinity))).toBe(5);
+  });
+
+  it('в обрезанном списке есть кнопка «показать все»', () => {
+    const ctx = context();
+    const topic = normaliseTopicUrl('https://example.com/a')!;
+    const makeView = (id: string): CommentView => ({
+      event: { id, pubkey: 'a'.repeat(64), created_at: 1, kind: 1111, tags: [], content: id, sig: 'b'.repeat(128) },
+      parsed: { id, pubkey: 'a'.repeat(64), createdAt: 1, content: id, parentId: null, parentPubkey: null, topic: topic.id, topicKind: 'web', title: null },
+      difficulty: 0,
+      required: 8,
+      standing: { trust: 0, distance: -1, tier: 'unknown' },
+      admission: { accepted: false, difficulty: 0, required: 8, reason: 'no-work' },
+      score: 0,
+      replies: [],
+    });
+    const views = Array.from({ length: 10 }, (_, index) => makeView(`${index}`.padStart(64, 'c')));
+    const html = renderCommentList(ctx, views, topic, 4);
+    expect(html).toContain('data-show-all');
+    expect(html).toContain('Показано 4 из 10');
   });
 });

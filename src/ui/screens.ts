@@ -284,9 +284,40 @@ function anonymousDifficulty(ctx: ServerContext): number {
     return requiredDifficulty(ctx.store.trust, session.keyPair.publicKey);
 }
 
-export function renderCommentList(ctx: ServerContext, views: CommentView[], topic: Topic): string {
+export function renderCommentList(ctx: ServerContext, views: CommentView[], topic: Topic, budget = Number.POSITIVE_INFINITY): string {
     if (views.length === 0) return renderEmptyThread(ctx);
-    return `<div class="tree">${views.map((view) => renderComment(ctx, view, topic)).join('')}</div>`;
+    const sliced = sliceTree(views, budget);
+    const hidden = countTree(views) - countTree(sliced);
+    return `
+        <div class="tree">${sliced.map((view) => renderComment(ctx, view, topic)).join('')}</div>
+        ${hidden > 0
+            ? `<div class="panel more-panel">
+                   <p>Показано ${countTree(sliced)} из ${countTree(views)} комментариев — остальные свёрнуты, чтобы страница не тормозила.</p>
+                   <button class="button secondary" type="button" data-show-all>Показать все ${countTree(views)}</button>
+               </div>`
+            : ''}`;
+}
+
+/** Обрезает дерево по бюджету узлов, сохраняя структуру ответов. */
+export function sliceTree(views: CommentView[], budget: number): CommentView[] {
+    if (!Number.isFinite(budget)) return views;
+    let left = budget;
+    const walk = (list: CommentView[]): CommentView[] => {
+        const result: CommentView[] = [];
+        for (const view of list) {
+            if (left <= 0) return result;
+            left -= 1;
+            result.push({ ...view, replies: walk(view.replies) });
+        }
+        return result;
+    };
+    return walk(views);
+}
+
+export function countTree(views: CommentView[]): number {
+    let total = 0;
+    for (const view of views) total += 1 + countTree(view.replies);
+    return total;
 }
 
 export function renderComment(ctx: ServerContext, view: CommentView, topic: Topic): string {

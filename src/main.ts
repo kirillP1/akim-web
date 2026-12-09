@@ -21,6 +21,7 @@ import type { ServerContext } from './ui/context';
 import { escapeHtml, groupDigits, hashRate, plural } from './ui/format';
 import {
     renderAbout,
+    renderCommentList,
     renderComposer,
     renderHome,
     renderInvalidTopic,
@@ -147,10 +148,29 @@ function paint(): void {
     }
 }
 
-/** Обновляет только список комментариев, не перерисовывая форму ввода. */
+/** Сколько комментариев рисуем сразу; остальные — по кнопке. */
+const RENDER_BUDGET = 250;
+let showAllComments = false;
+let lastThreadPaint = 0;
+let threadPaintTimer: ReturnType<typeof setTimeout> | undefined;
+
+/**
+ * Обновляет список комментариев. На больших темах (сотни ответов) полная
+ * перерисовка на каждое новое событие — это мегабайты HTML и заметные рывки,
+ * поэтому обновления склеиваются и по умолчанию рисуется бюджет узлов.
+ */
 function refreshThread(topic: Topic, focusCommentId?: string): void {
     const container = document.querySelector<HTMLElement>('#thread-comments');
     if (!container) return;
+
+    const since = Date.now() - lastThreadPaint;
+    if (since < 120) {
+        clearTimeout(threadPaintTimer);
+        threadPaintTimer = setTimeout(() => refreshThread(topic, focusCommentId), 120 - since);
+        return;
+    }
+    lastThreadPaint = Date.now();
+
     const views = store.topicTree(topic);
     const total = store.topicCount(topic);
 
@@ -161,8 +181,9 @@ function refreshThread(topic: Topic, focusCommentId?: string): void {
     const topicTotal = document.querySelector<HTMLElement>('#topic-total');
     if (topicTotal) topicTotal.textContent = String(total);
 
+    const budget = showAllComments ? Number.POSITIVE_INFINITY : RENDER_BUDGET;
     container.innerHTML = views.length
-        ? renderCommentTree(topic, views)
+        ? renderCommentList(ctx, views, topic, budget)
         : `<div class="panel empty"><strong>Комментариев пока нет</strong><p>Начните обсуждение — комментарий уйдёт на релеи и станет виден всем.</p></div>`;
 
     if (focusCommentId) {
@@ -171,19 +192,6 @@ function refreshThread(topic: Topic, focusCommentId?: string): void {
     }
     updateComposerHint();
 }
-
-function renderCommentTree(topic: Topic, views: ReturnType<Store['topicTree']>): string {
-    // Используем тот же рендер, что и серверный экран, чтобы не расходились разметки.
-    return `<div class="tree">${views.map((view) => renderCommentNode(view, topic)).join('')}</div>`;
-}
-
-function renderCommentNode(view: ReturnType<Store['topicTree']>[number], topic: Topic): string {
-    const { renderComment } = screensModule;
-    return renderComment(ctx, view, topic);
-}
-
-// Ленивая ссылка на модуль экранов, чтобы не тянуть его дважды в графе импортов.
-import * as screensModule from './ui/screens';
 
 /* --------------------------------------------------------------------- шапка */
 
@@ -408,6 +416,12 @@ document.addEventListener('click', (event) => {
 
     if (target.id === 'cancel-reply') {
         resetComposer();
+        return;
+    }
+    if (target.closest('[data-show-all]')) {
+        showAllComments = true;
+        const route = parseRoute();
+        if (route.name === 'thread' && route.topic) refreshThread(route.topic);
         return;
     }
     if (target.id === 'profile-logout') {
