@@ -122,17 +122,7 @@ export function topicFilters(topic: Topic, limit = 500): unknown[] {
   ];
 }
 
-/** Фильтр для «последних обсуждений»: любые комментарии, свежие сверху. */
-export function recentFilters(limit = 300): unknown[] {
-  return [{ kinds: [KIND_COMMENT], limit }];
-}
-
 /** Фильтр для профиля автора (kind 0, заменяемое событие). */
 export function profileFilters(pubkeys: string[]): unknown[] {
   return [{ kinds: [0], authors: pubkeys.slice(0, 200) }];
-}
-
-/** Фильтр для графа подписок (kind 3, заменяемое событие). */
-export function contactListFilters(pubkeys: string[]): unknown[] {
-  return [{ kinds: [3], authors: pubkeys.slice(0, 200) }];
 }

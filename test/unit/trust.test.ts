@@ -1,135 +1,103 @@
-import { describe, expect, it } from 'vitest';
-import { computeTrust, distanceOf, tierOf, trustOf, type TrustGraphInput } from '../../src/trust/graph';
+// @vitest-environment happy-dom
+import 'fake-indexeddb/auto';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { agentBindingMarker, createCounterpartySource } from '../../src/adapters/cybercore';
+import { normaliseTopicUrl } from '../../src/lib/topic';
+import { buildCommentEvent } from '../../src/nostr/comments';
+import { signEvent, verifyEvent } from '../../src/nostr/event';
+import { createKeyPair } from '../../src/nostr/keys';
+import { buildReaction } from '../../src/nostr/reactions';
+import { RelayPool } from '../../src/nostr/relay';
+import { parseProfileContent, SessionManager } from '../../src/state/session';
+import { Store } from '../../src/state/store';
+import { EventCache } from '../../src/storage/cache';
+import { parseAgentDid } from '../../src/trust/counterparties';
 
-function graph(entries: Record<string, string[]>, root: string | null): TrustGraphInput {
-  return { follows: new Map(Object.entries(entries).map(([key, list]) => [key, list])), root };
-}
+const DID = 'did:cybercore:test_agent';
+const author = createKeyPair();
 
-const ME = 'me'.padEnd(64, 'e');
-const ALICE = 'alice'.padEnd(64, 'a').slice(0, 64);
-const BOB = 'bob'.padEnd(64, 'b');
-const CAROL = 'carol'.padEnd(64, 'c');
-const MALLORY = 'mallory'.padEnd(64, 'm');
-const SYBIL = Array.from({ length: 20 }, (_, index) => `sybil${index}`.padEnd(64, 's').slice(0, 64));
+afterEach(() => vi.unstubAllGlobals());
 
-describe('сеть доверия: персонализированный PageRank', () => {
-  it('доверяет себе максимально, прямым контактам — высоко', () => {
-    const snapshot = computeTrust(
-      graph(
-        {
-          [ME]: [ALICE, BOB],
-          [ALICE]: [CAROL],
-        },
-        ME,
-      ),
-    );
-    expect(trustOf(snapshot, ME)).toBe(1);
-    expect(trustOf(snapshot, ALICE)).toBeCloseTo(0.85, 5);
-    expect(distanceOf(snapshot, ME)).toBe(0);
-    expect(distanceOf(snapshot, ALICE)).toBe(1);
-    expect(distanceOf(snapshot, CAROL)).toBe(2);
+describe('привязка агента и источник доверия', () => {
+  it('принимает DID и ссылку на визитку, отклоняет посторонние сайты', () => {
+    const suffix = '/catalog/' + encodeURIComponent(DID);
+    expect(parseAgentDid(DID)).toBe(DID);
+    expect(parseAgentDid('https://vcards.cybercore-hub.ru' + suffix)).toBe(DID);
+    expect(parseAgentDid('https://example.com' + suffix)).toBeNull();
+    expect(parseAgentDid('did:cybercore:bad/value')).toBeNull();
   });
 
-  it('отдаёт другу друга больше доверия, чем постороннему', () => {
-    const snapshot = computeTrust(
-      graph(
-        {
-          [ME]: [ALICE, BOB],
-          [ALICE]: [CAROL, MALLORY],
-          [BOB]: [CAROL],
-        },
-        ME,
-      ),
-    );
-    expect(trustOf(snapshot, CAROL)).toBeGreaterThan(trustOf(snapshot, MALLORY));
+  it('сохраняет DID в подписанном профиле и позволяет отвязать его, сохраняя другие поля', () => {
+    const session = new SessionManager();
+    session.login(author.secretKey, { name: 'Автор', about: '' });
+    const input = session.buildProfileEvent(1, { name: 'Автор', about: '', agentDid: DID }, '{"website":"https://example.com"}')!;
+    const event = session.sign(input);
+    expect(verifyEvent(event)).toBe(true);
+    expect(parseProfileContent(event.content).agentDid).toBe(DID);
+    const removed = session.buildProfileEvent(2, { name: 'Автор', about: '' }, event.content)!;
+    expect(parseProfileContent(removed.content).agentDid).toBeUndefined();
+    expect(JSON.parse(removed.content).website).toBe('https://example.com');
   });
 
-  it('не даёт доверия кольцу сирийских аккаунтов', () => {
-    const ring: Record<string, string[]> = {};
-    for (const key of SYBIL) ring[key] = SYBIL.filter((other) => other !== key);
-    ring[ME] = [ALICE];
-    ring[ALICE] = [CAROL];
-    const snapshot = computeTrust(graph(ring, ME));
-    const ringTrust = SYBIL.map((key) => trustOf(snapshot, key));
-    const maxRing = Math.max(...ringTrust);
-    expect(maxRing).toBeLessThan(0.05);
-    expect(trustOf(snapshot, ALICE)).toBeGreaterThan(maxRing);
-    expect(trustOf(snapshot, CAROL)).toBeGreaterThan(maxRing);
+  it('читает настоящее число, включая ноль, только при подтверждённой привязке', async () => {
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ count: 0 }))
+      .mockResolvedValueOnce(Response.json({
+        did: DID, humanLayer: { description: 'Профиль\n' + agentBindingMarker(author.publicKey) },
+      }))
+      .mockResolvedValueOnce(Response.json({ count: 99, verifiedNostrPubkey: createKeyPair().publicKey }))
+      .mockResolvedValueOnce(Response.json({ count: -1 }));
+    vi.stubGlobal('fetch', fetch);
+
+    expect(createCounterpartySource(undefined)).toBeUndefined();
+    const source = createCounterpartySource('https://example.com/count/{did}', 'https://example.com/card')!;
+    expect(await source.count(DID, author.publicKey)).toBe(0);
+    expect(fetch.mock.calls[0]?.[0]).toBe('https://example.com/count/' + encodeURIComponent(DID));
+    expect(new URL(fetch.mock.calls[1]?.[0]).searchParams.get('did')).toBe(DID);
+    expect(await source.count(DID, author.publicKey)).toBeNull();
+    expect(await source.count(DID, author.publicKey)).toBeNull();
   });
 
-  it('не раздувает доверие массовой подпиской спамера на всех', () => {
-    const snapshot = computeTrust(
-      graph(
-        {
-          [ME]: [ALICE, BOB, CAROL],
-          [MALLORY]: [ALICE, BOB, CAROL, ME],
-        },
-        ME,
-      ),
-    );
-    // Спамер подписан на нас, но это не придаёт ему доверия: рёбра направленные.
-    expect(distanceOf(snapshot, MALLORY)).toBe(-1);
-    expect(trustOf(snapshot, MALLORY)).toBe(0);
-    expect(snapshot.byKey.get(MALLORY)?.followsYou).toBe(true);
-    expect(snapshot.byKey.get(MALLORY)?.follows).toBe(false);
-  });
-
-  it('подписка на вас не даёт доверия, но видна в профиле', () => {
-    const snapshot = computeTrust(
-      graph(
-        {
-          [ALICE]: [ME],
-        },
-        ME,
-      ),
-    );
-    expect(distanceOf(snapshot, ALICE)).toBe(-1);
-    expect(trustOf(snapshot, ALICE)).toBe(0);
-    expect(snapshot.byKey.get(ALICE)?.followsYou).toBe(true);
-  });
-
-  it('возвращает пустой снимок без корня', () => {
-    const snapshot = computeTrust(graph({ [ME]: [ALICE] }, null));
-    expect(snapshot.size).toBe(0);
-    expect(trustOf(snapshot, ALICE)).toBe(0);
-    expect(distanceOf(snapshot, ALICE)).toBe(-1);
-  });
-
-  it('устойчив к циклам и самоподпискам', () => {
-    const snapshot = computeTrust(
-      graph(
-        {
-          [ME]: [ALICE, ME],
-          [ALICE]: [BOB, ME],
-          [BOB]: [ALICE, BOB],
-        },
-        ME,
-      ),
-    );
-    expect(Number.isFinite(trustOf(snapshot, BOB))).toBe(true);
-    expect(trustOf(snapshot, BOB)).toBeGreaterThan(0);
-  });
-
-  it('сходится за разумное число итераций на графе в 5000 узлов', () => {
-    const follows: Record<string, string[]> = {};
-    const keys = Array.from({ length: 5000 }, (_, index) => `user${index}`.padEnd(64, 'x').slice(0, 64));
-    keys.forEach((key, index) => {
-      follows[key] = [keys[(index + 1) % keys.length] as string, keys[(index * 7 + 3) % keys.length] as string];
+  it('сортирует подтверждённое число выше отсутствующего и не меняет доверие после реакции', async () => {
+    const otherAuthor = createKeyPair();
+    const peer = createKeyPair();
+    const source = { count: vi.fn(async () => 0) };
+    const store = new Store({ relays: [], sort: 'trust' }, {
+      relay: new RelayPool([]), cache: new EventCache(), counterpartySource: source,
     });
-    follows[ME] = [keys[0] as string, keys[1] as string];
-    const started = performance.now();
-    const snapshot = computeTrust(graph(follows, ME));
-    const elapsed = performance.now() - started;
-    expect(snapshot.size).toBeGreaterThan(4000);
-    expect(snapshot.iterations).toBeLessThanOrEqual(60);
-    expect(elapsed).toBeLessThan(3000);
+    const session = new SessionManager();
+    session.login(author.secretKey, { name: 'Автор', about: '', agentDid: DID });
+    const topic = normaliseTopicUrl('https://example.com/discussion')!;
+    const old = session.sign(buildCommentEvent({ topic, content: 'С DID' }, author.publicKey, 1));
+    const recent = signEvent(buildCommentEvent({ topic, content: 'Без DID' }, otherAuthor.publicKey, 2), otherAuthor.secretKey);
+    store.ingest(old, { persist: false });
+    store.ingest(recent, { persist: false });
+    expect(store.topicTree(topic).map(({ event }) => event.id)).toEqual([recent.id, old.id]);
+
+    store.ingest(session.sign(session.buildProfileEvent()!), { persist: false });
+    await store.refreshCounterparties();
+    expect(store.topicTree(topic).map(({ event }) => event.id)).toEqual([old.id, recent.id]);
+    expect(store.counterparties(author.publicKey)).toBe(0);
+    expect(store.counterparties(otherAuthor.publicKey)).toBeNull();
+
+    const like = signEvent(buildReaction(recent, peer.publicKey, '+', 3), peer.secretKey);
+    const dislike = signEvent(buildReaction(recent, peer.publicKey, '-', 4), peer.secretKey);
+    store.ingest(like, { persist: false });
+    store.ingest(dislike, { persist: false });
+    store.ingest(like, { persist: false });
+    expect(store.reactionCounts(recent.id)).toEqual({ likes: 0, dislikes: 1 });
+    expect(store.topicTree(topic).map(({ event }) => event.id)).toEqual([old.id, recent.id]);
+    store.stop();
   });
 
-  it('разделяет уровни доверия', () => {
-    expect(tierOf(1, 0)).toBe('self');
-    expect(tierOf(0.85, 1)).toBe('trusted');
-    expect(tierOf(0.3, 2)).toBe('known');
-    expect(tierOf(0.01, 5)).toBe('weak');
-    expect(tierOf(0, -1)).toBe('unknown');
+  it('при отсутствии подтверждения релея не добавляет комментарий в ленту', async () => {
+    const cache = new EventCache();
+    const store = new Store({ relays: [], sort: 'trust' }, { relay: new RelayPool([]), cache });
+    const topic = normaliseTopicUrl('https://example.com/rejected')!;
+    const event = signEvent(buildCommentEvent({ topic, content: 'Не принято' }, author.publicKey), author.secretKey);
+    expect((await store.publish(event)).ok).toBe(false);
+    expect(store.topicCount(topic)).toBe(0);
+    expect(await cache.byTopic(topic.id)).toEqual([]);
+    store.stop();
   });
 });
