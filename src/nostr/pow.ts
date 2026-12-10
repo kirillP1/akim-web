@@ -16,6 +16,8 @@ import { bytesToHex, utf8ToBytes } from '../lib/hex';
 import { serialiseForId, type NostrTag, type UnsignedEvent } from './event';
 
 export const NONCE_TAG = 'nonce';
+/** Одинаковая сложность для всех авторов. */
+export const COMMENT_WORK_BITS = 8;
 /** Ширина значения nonce в десятичных цифрах: 16 знаков хватает на 10^16 попыток. */
 export const NONCE_WIDTH = 16;
 

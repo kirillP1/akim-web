@@ -15,14 +15,15 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:e2e": "node test/e2e/run.mjs && node test/e2e/trust.mjs",
+    "test:e2e": "node test/e2e/run.mjs && node test/e2e/cybercore.mjs",
     "test:shots": "node scripts/screenshots.mjs",
     "verify": "npm run typecheck && npm run test && npm run build"
   },
   "dependencies": {
     "@noble/curves": "^2.5.0",
     "@noble/hashes": "^2.5.0",
-    "@scure/base": "^2.4.0"
+    "@scure/base": "^2.4.0",
+    "oauth4webapi": "^3.8.9"
   },
   "devDependencies": {
     "@types/node": "^24.10.1",

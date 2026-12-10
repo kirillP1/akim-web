@@ -253,6 +253,16 @@ input[type=checkbox] { accent-color: var(--violet); width: 18px; height: 18px; }
 .details dt { color: var(--muted); }
 .details dd { margin: 0; }
 .source-url { overflow-wrap: anywhere; }
+.agent-proof { display: block; user-select: all; }
+.reaction-button[aria-pressed="true"] { color: var(--text); text-decoration: underline; }
+.sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+}
 
 /* Композер */
 .composer { margin-bottom: 16px; }
@@ -290,7 +300,6 @@ input[type=checkbox] { accent-color: var(--violet); width: 18px; height: 18px; }
 .badge.work { color: var(--accent); background: #262038; border-color: #443a5e; font-variant-numeric: tabular-nums; }
 .comment-meta { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: .78rem; color: var(--dim); }
 .comment-foot { display: flex; gap: 12px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
-.comment.low-work { border-color: #4a3a2c; }
 .more-panel { margin-top: 14px; display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
 .more-panel p { margin: 0; }
 .comment-note { font-size: .78rem; color: var(--warn); }
@@ -341,6 +350,8 @@ dialog h3 { margin: 20px 0 8px; }
 dialog p { margin-bottom: 16px; }
 .dialog-close { position: absolute; right: 12px; top: 8px; font-size: 1.3rem; }
 .profile-actions { margin-top: 16px; }
+.cybercore-login { margin-bottom: 16px; }
+.cybercore-login .hint { margin-top: 6px; }
 .filter-actions { margin-top: 16px; }
 .checkbox-row { display: flex; align-items: center; gap: 10px; margin: 14px 0; font-weight: 500; }
 
@@ -369,6 +380,9 @@ dialog p { margin-bottom: 16px; }
     font-size: .88rem;
 }
 .relay-item span:first-child { overflow-wrap: anywhere; }
+.relay-address { min-width: 0; }
+.relay-address small { display: block; color: var(--dim); }
+#relay-catalog { margin-top: 10px; }
 .relay-state { font-size: .76rem; color: var(--dim); white-space: nowrap; }
 
 /* Прогресс майнинга */

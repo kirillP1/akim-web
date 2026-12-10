@@ -7,6 +7,7 @@
  */
 
 import type { NostrEvent } from '../nostr/event';
+import type { EventStorage } from '../state/ports';
 
 const DB_NAME = 'akim-web';
 const DB_VERSION = 1;
@@ -24,6 +25,8 @@ export interface StoredEvent {
   raw: string;
   /** Когда событие попало в кэш. */
   cachedAt: number;
+  /** Записи из старой версии могли быть сохранены до ответа релея. */
+  confirmed?: true;
 }
 
 function openDatabase(): Promise<IDBDatabase> {
@@ -83,7 +86,7 @@ function runTransaction<T>(
   );
 }
 
-export class EventCache {
+export class EventCache implements EventStorage {
   async put(event: NostrEvent, topic: string | null): Promise<void> {
     const record: StoredEvent = {
       id: event.id,
@@ -93,6 +96,7 @@ export class EventCache {
       topic,
       raw: JSON.stringify(event),
       cachedAt: Date.now(),
+      confirmed: true,
     };
     await runTransaction(STORE_EVENTS, 'readwrite', (transaction) => {
       transaction.objectStore(STORE_EVENTS).put(record);
@@ -112,6 +116,7 @@ export class EventCache {
           topic,
           raw: JSON.stringify(event),
           cachedAt: Date.now(),
+          confirmed: true,
         } satisfies StoredEvent);
       }
     });
@@ -120,8 +125,8 @@ export class EventCache {
   async byTopic(topic: string): Promise<NostrEvent[]> {
     return runTransaction(STORE_EVENTS, 'readonly', (transaction) => {
       const index = transaction.objectStore(STORE_EVENTS).index('topic');
-      return requestToPromise<NostrEvent[]>(index.getAll(topic)).then((rows) =>
-        rows.map((record) => JSON.parse((record as unknown as StoredEvent).raw) as NostrEvent),
+      return requestToPromise<StoredEvent[]>(index.getAll(topic)).then((rows) =>
+        rows.filter((record) => record.confirmed).map((record) => JSON.parse(record.raw) as NostrEvent),
       );
     });
   }
@@ -131,6 +136,7 @@ export class EventCache {
       const store = transaction.objectStore(STORE_EVENTS);
       return requestToPromise<StoredEvent[]>(store.getAll()).then((rows) =>
         rows
+          .filter((record) => record.confirmed)
           .sort((left, right) => right.created_at - left.created_at)
           .slice(0, limit)
           .map((record) => JSON.parse(record.raw) as NostrEvent),
@@ -161,6 +167,16 @@ export class EventCache {
     return runTransaction(STORE_META, 'readonly', (transaction) => {
       const store = transaction.objectStore(STORE_META);
       return requestToPromise<T | undefined>(store.get(key));
+    });
+  }
+
+  async putMetaIfAbsent<T>(key: string, value: T): Promise<T> {
+    return runTransaction(STORE_META, 'readwrite', async (transaction) => {
+      const store = transaction.objectStore(STORE_META);
+      const previous = await requestToPromise<T | undefined>(store.get(key));
+      if (previous !== undefined) return previous;
+      store.add(value, key);
+      return value;
     });
   }
 }

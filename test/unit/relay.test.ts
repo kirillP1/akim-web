@@ -6,8 +6,6 @@ import { buildCommentEvent, parseComment } from '../../src/nostr/comments';
 import { applyMined, mineSync, verifyWork } from '../../src/nostr/pow';
 import { RelayPool } from '../../src/nostr/relay';
 import { normaliseTopicUrl } from '../../src/lib/topic';
-import { computeTrust } from '../../src/trust/graph';
-import { checkAdmission, requiredDifficulty } from '../../src/trust/policy';
 
 /**
  * Мини-релей: принимает EVENT, отвечает OK и отдаёт события по REQ.
@@ -160,21 +158,21 @@ describe('полный путь: майнинг → подпись → реле�
     expect(relay.events.has(forged.id)).toBe(false);
   });
 
-  it('политика: своему ключу нужно меньше работы, чем незнакомцу', () => {
-    const trustedSnapshot = computeTrust({
-      root: author.publicKey,
-      follows: new Map([[author.publicKey, []]]),
-    });
-    const own = requiredDifficulty(trustedSnapshot, author.publicKey);
-    const stranger = requiredDifficulty(trustedSnapshot, 'f'.repeat(64));
-    expect(own).toBeLessThan(stranger);
-
-    const admitted = checkAdmission(
-      trustedSnapshot,
-      { id: 'x', pubkey: author.publicKey, tags: [['nonce', '0', String(own)]] },
-      own,
-    );
-    expect(admitted.accepted).toBe(true);
+  it('переносит уже открытую подписку на добавленный релей', async () => {
+    const reader = new RelayPool([]);
+    const received: NostrEvent[] = [];
+    reader.connect();
+    reader.onEvent((event) => received.push(event));
+    reader.subscribe([{ kinds: [1111], '#I': [topic.id] }]);
+    try {
+      expect(reader.addAndConnect(relay.url)).toBe(true);
+      await waitFor(() => received.length > 0);
+      expect(parseComment(received[0]!)?.topic).toBe(topic.id);
+      reader.removeRelay(relay.url);
+      expect(reader.states()).toEqual([]);
+    } finally {
+      reader.close();
+    }
   });
 
   it('чужой ключ восстанавливается из nsec и остаётся тем же', () => {

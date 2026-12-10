@@ -7,22 +7,34 @@
  */
 
 import './styles.css';
-import { normaliseTopicUrl, safeHostOf, type Topic } from './lib/topic';
+import { agentBindingMarker, createCounterpartySource } from './adapters/cybercore';
+import {
+    beginCyberCoreLogin, completeCyberCoreLogin, CyberCoreLoginError,
+    cyberCoreLoginConfig, isCyberCoreCallback, withoutCyberCoreResponse,
+} from './adapters/cybercore-login';
+import { MAX_RELAYS, normaliseRelayUrl } from './lib/relay-url';
+import { normaliseTopicUrl, safeHostOf, topicDisplayHost, type Topic } from './lib/topic';
 import { buildCommentEvent } from './nostr/comments';
 import { signEvent, type NostrEvent, type UnsignedEvent } from './nostr/event';
 import { parseKeyInput, selfTestKey } from './nostr/keys';
-import { applyMined, verifyWork } from './nostr/pow';
-import { DEFAULT_RELAYS, loadSettings, Store, type SortMode } from './state/store';
+import { applyMined, COMMENT_WORK_BITS, verifyWork } from './nostr/pow';
+import { buildReaction, type Vote } from './nostr/reactions';
+import { PUBLIC_RELAYS } from './nostr/relay-directory';
+import { Store, type SortMode } from './state/store';
 import { Miner, type MineOutcome } from './state/miner';
 import { SessionManager, readStoredSession, type Profile } from './state/session';
 import { RelayPool } from './nostr/relay';
-import { requiredDifficulty } from './trust/policy';
+import { EventCache } from './storage/cache';
+import { CyberCoreKeyConflict, cyberCoreSigningKey } from './storage/cybercore-keys';
+import { loadSettings, saveSettings } from './storage/settings';
+import { parseAgentDid } from './trust/counterparties';
 import type { ServerContext } from './ui/context';
-import { escapeHtml, groupDigits, hashRate, plural } from './ui/format';
+import { attr, escapeHtml, groupDigits, hashRate, plural } from './ui/format';
 import {
     renderAbout,
     renderCommentList,
     renderComposer,
+    renderEmptyThread,
     renderHome,
     renderInvalidTopic,
     renderNotFound,
@@ -35,8 +47,28 @@ const app = document.querySelector<HTMLElement>('#app');
 if (!app) throw new Error('Не найден контейнер приложения');
 
 const session = new SessionManager();
-const store = new Store(loadSettings());
+const cache = new EventCache();
+const cyberCoreLogin = cyberCoreLoginConfig(
+    import.meta.env.VITE_CYBERCORE_OIDC_ISSUER,
+    import.meta.env.VITE_CYBERCORE_OIDC_CLIENT_ID,
+    import.meta.env.VITE_CYBERCORE_OIDC_DID_CLAIM,
+);
+const initialPage = new URL(location.href);
+const cyberCoreCallback = isCyberCoreCallback(initialPage);
+let cyberCoreBusy = cyberCoreCallback;
+if (cyberCoreCallback) history.replaceState(history.state, '', withoutCyberCoreResponse(initialPage));
+const settings = loadSettings();
+const store = new Store(settings, {
+    relay: new RelayPool(settings.relays),
+    cache,
+    saveSettings,
+    counterpartySource: createCounterpartySource(
+        import.meta.env.VITE_CYBERCORE_COUNTERPARTIES_URL,
+        import.meta.env.VITE_CYBERCORE_REGISTRY_URL,
+    ),
+});
 const miner = new Miner();
+const pendingVotes = new Set<string>();
 
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -93,6 +125,7 @@ function parseRoute(): Route {
 
 let renderQueued = false;
 let lastTopicKey: string | null = null;
+let lastHomeMarkup: string | null = null;
 
 /**
  * Перерисовка откладывается до конца текущей задачи, чтобы пачка событий от
@@ -113,18 +146,27 @@ function paint(): void {
     const route = parseRoute();
     syncHeader();
     syncRelays();
+    if (dialog('trust')?.open) renderTrustDialog();
+    if (route.name !== 'thread') store.unloadTopic();
+    if (route.name !== 'home') lastHomeMarkup = null;
 
     switch (route.name) {
-        case 'home':
+        case 'home': {
             lastTopicKey = null;
-            app!.innerHTML = renderHome(ctx);
+            const markup = renderHome(ctx);
+            if (markup !== lastHomeMarkup) {
+                app!.innerHTML = markup;
+                lastHomeMarkup = markup;
+            }
             break;
+        }
         case 'about':
             lastTopicKey = null;
             app!.innerHTML = renderAbout(ctx);
             break;
         case 'profile':
             lastTopicKey = null;
+            store.requestProfile(route.pubkey!);
             app!.innerHTML = renderProfile(ctx, route.pubkey!);
             break;
         case 'thread': {
@@ -133,8 +175,10 @@ function paint(): void {
             const changed = lastTopicKey !== key;
             lastTopicKey = key;
             if (changed) {
+                showAllComments = false;
+                const loading = store.loadTopic(topic);
                 app!.innerHTML = renderTopic(ctx, topic);
-                void store.loadTopic(topic).then(() => {
+                void loading.then(() => {
                     refreshThread(topic, route.commentId);
                 });
             } else {
@@ -160,6 +204,7 @@ let threadPaintTimer: ReturnType<typeof setTimeout> | undefined;
  * поэтому обновления склеиваются и по умолчанию рисуется бюджет узлов.
  */
 function refreshThread(topic: Topic, focusCommentId?: string): void {
+    if (lastTopicKey !== topic.id) return;
     const container = document.querySelector<HTMLElement>('#thread-comments');
     if (!container) return;
 
@@ -173,6 +218,8 @@ function refreshThread(topic: Topic, focusCommentId?: string): void {
 
     const views = store.topicTree(topic);
     const total = store.topicCount(topic);
+    const title = document.querySelector<HTMLElement>('#thread-topic-title');
+    if (title) title.textContent = store.topicTitle(topic) ?? topicDisplayHost(topic);
 
     const countElement = document.querySelector<HTMLElement>('#comment-count');
     if (countElement) countElement.textContent = String(total);
@@ -184,13 +231,12 @@ function refreshThread(topic: Topic, focusCommentId?: string): void {
     const budget = showAllComments ? Number.POSITIVE_INFINITY : RENDER_BUDGET;
     container.innerHTML = views.length
         ? renderCommentList(ctx, views, topic, budget)
-        : `<div class="panel empty"><strong>Комментариев пока нет</strong><p>Начните обсуждение — комментарий уйдёт на релеи и станет виден всем.</p></div>`;
+        : renderEmptyThread(ctx);
 
     if (focusCommentId) {
         const target = document.getElementById(`comment-${focusCommentId}`);
         target?.focus();
     }
-    updateComposerHint();
 }
 
 /* --------------------------------------------------------------------- шапка */
@@ -205,9 +251,15 @@ function syncHeader(): void {
     }
     if (profileLink) {
         profileLink.hidden = !current;
-        if (current) profileLink.textContent = current.profile.name || 'Мой профиль';
+        if (current) {
+            profileLink.textContent = store.profiles.get(current.keyPair.publicKey)?.name
+                || current.profile.name || 'Мой профиль';
+        }
     }
 }
+
+let relayListMarkup = '';
+let relayCatalogMarkup = '';
 
 function syncRelays(): void {
     const states = store.getRelayStates();
@@ -218,22 +270,70 @@ function syncRelays(): void {
         const status = open > 0 ? 'open' : states.some((state) => state.status === 'connecting') ? 'connecting' : states.some((state) => state.status === 'error') ? 'error' : 'idle';
         dot.dataset.status = status;
     }
-    if (label) label.textContent = `Релеи ${open}/${states.length}`;
+    const summary = `Подключено ${open} из ${states.length} выбранных`;
+    if (label) {
+        label.textContent = `Релеи ${open}/${states.length}`;
+        label.title = summary;
+    }
 
     const list = document.querySelector<HTMLElement>('#relay-list');
-    if (list && document.querySelector('#relays')?.hasAttribute('open')) {
-        list.innerHTML = states
+    if (list && dialog('relays')?.open) {
+        const status = document.querySelector<HTMLElement>('#relay-summary');
+        if (status) status.textContent = summary;
+        const markup = states.length === 0 ? '<li>Список релеев пуст.</li>' : states
             .map(
                 (state) => `<li class="relay-item">
-                    <span>${escapeHtml(state.url)}</span>
-                    <span class="relay-state">${escapeHtml(relayStatusLabel(state.status))}</span>
+                    <span class="relay-address">${escapeHtml(state.url)}</span>
+                    <span class="relay-state" title="${attr(state.error ?? '')}">${escapeHtml(relayStatusLabel(state.status))}</span>
+                    <button class="quiet" type="button" data-remove-relay="${attr(state.url)}" aria-label="Удалить релей ${attr(state.url)}">Удалить</button>
                 </li>`,
             )
             .join('');
+        if (markup !== relayListMarkup) {
+            list.innerHTML = markup;
+            relayListMarkup = markup;
+        }
+        syncRelayCatalog();
     }
 
     const topicRelays = document.querySelector<HTMLElement>('#topic-relays');
     if (topicRelays) topicRelays.textContent = `${open} из ${states.length} подключено`;
+}
+
+function syncRelayCatalog(): void {
+    const list = document.querySelector<HTMLElement>('#relay-catalog');
+    const input = document.querySelector<HTMLInputElement>('#relay-search');
+    if (!list || !input) return;
+    const search = input.value.trim().toLowerCase();
+    const selected = store.getSettings().relays;
+    const matches = PUBLIC_RELAYS.filter(({ name, url }) => `${name} ${url}`.toLowerCase().includes(search));
+    const markup = matches.length === 0 ? '<li>Ничего не найдено.</li>' : matches.map(({ name, url }) => `
+        <li class="relay-item">
+            <span class="relay-address"><strong>${escapeHtml(name)}</strong><small>${escapeHtml(url)}</small></span>
+            ${selected.includes(url)
+                ? '<span class="relay-state">Добавлен</span>'
+                : `<button class="quiet" type="button" data-add-relay="${attr(url)}"
+                    aria-label="Добавить релей ${attr(name)}">Добавить</button>`}
+        </li>`).join('');
+    if (markup !== relayCatalogMarkup) {
+        list.innerHTML = markup;
+        relayCatalogMarkup = markup;
+    }
+}
+
+function addRelay(url: string): boolean {
+    const relays = store.getSettings().relays;
+    if (relays.includes(url)) {
+        notify('Этот релей уже в вашем списке', 'info');
+        return false;
+    }
+    if (relays.length >= MAX_RELAYS) {
+        notify(`В списке может быть до ${MAX_RELAYS} релеев`, 'error');
+        return false;
+    }
+    store.updateSettings({ relays: [...relays, url] });
+    syncRelays();
+    return true;
 }
 
 function relayStatusLabel(status: string): string {
@@ -275,7 +375,11 @@ function closeDialog(id: string): void {
 
 function renderTrustDialog(): void {
     const body = document.querySelector<HTMLElement>('#trust-body');
-    if (body) body.innerHTML = renderTrust(ctx);
+    if (!body) return;
+    const content = renderTrust(ctx);
+    if (body.dataset.rendered === content) return;
+    body.innerHTML = content;
+    body.dataset.rendered = content;
 }
 
 /* -------------------------------------------------------------- диалог профиля */
@@ -285,8 +389,13 @@ function fillProfileDialog(): void {
     if (!current) return;
     const nameInput = document.querySelector<HTMLInputElement>('#profile-name');
     const bioInput = document.querySelector<HTMLTextAreaElement>('#profile-bio');
-    if (nameInput) nameInput.value = current.profile.name;
-    if (bioInput) bioInput.value = current.profile.about;
+    const profile = store.profiles.get(current.keyPair.publicKey) ?? current.profile;
+    const didInput = document.querySelector<HTMLInputElement>('#profile-did');
+    const proof = document.querySelector<HTMLElement>('#profile-agent-proof');
+    if (nameInput) nameInput.value = profile.name;
+    if (bioInput) bioInput.value = profile.about;
+    if (didInput) didInput.value = current.cyberCoreDid ?? profile.agentDid ?? '';
+    if (proof) proof.textContent = agentBindingMarker(current.keyPair.publicKey);
     const saveKey = document.querySelector<HTMLButtonElement>('#save-key');
     if (saveKey) {
         saveKey.textContent = current.persisted ? 'Обновить копию ключа' : 'Сохранить ключ в браузере';
@@ -351,7 +460,7 @@ async function publishComment(event: UnsignedEvent, target: number): Promise<Nos
     });
 
     const profile = session.session;
-    if (!profile) throw new Error('Нет активной сессии');
+    if (profile?.keyPair.publicKey !== event.pubkey) throw new Error('Сессия автора изменилась');
     const signed = signEvent(withNonce, profile.keyPair.secretKey);
 
     if (signed.id !== outcome.id) {
@@ -374,6 +483,12 @@ async function publishComment(event: UnsignedEvent, target: number): Promise<Nos
 document.addEventListener('click', (event) => {
     const target = event.target as HTMLElement | null;
     if (!target) return;
+
+    const cyberCoreButton = target.closest<HTMLButtonElement>('[data-cybercore-login]');
+    if (cyberCoreButton) {
+        void startCyberCoreLogin(cyberCoreButton.dataset.cybercoreLogin === 'link');
+        return;
+    }
 
     const opener = target.closest<HTMLElement>('[data-open]');
     if (opener) {
@@ -408,9 +523,21 @@ document.addEventListener('click', (event) => {
         return;
     }
 
-    const followButton = target.closest<HTMLElement>('[data-follow]');
-    if (followButton) {
-        void toggleFollow(followButton.dataset.follow, followButton);
+    const reactionButton = target.closest<HTMLButtonElement>('[data-reaction]');
+    if (reactionButton) {
+        void submitReaction(reactionButton);
+        return;
+    }
+
+    const removeRelay = target.closest<HTMLButtonElement>('[data-remove-relay]')?.dataset.removeRelay;
+    if (removeRelay) {
+        store.updateSettings({ relays: store.getSettings().relays.filter((url) => url !== removeRelay) });
+        return;
+    }
+    const catalogRelay = target.closest<HTMLButtonElement>('[data-add-relay]')?.dataset.addRelay;
+    if (catalogRelay) {
+        addRelay(catalogRelay);
+        document.querySelector<HTMLInputElement>('#relay-search')?.focus();
         return;
     }
 
@@ -426,7 +553,6 @@ document.addEventListener('click', (event) => {
     }
     if (target.id === 'profile-logout') {
         session.logout();
-        store.setRoot(null);
         notify('Вы вышли из профиля. Ключ остался в сохранённой копии, если вы её делали.', 'info');
         location.hash = '#/';
         render();
@@ -458,22 +584,12 @@ document.addEventListener('click', (event) => {
         return;
     }
     if (target.id === 'refresh-trust') {
-        const root = session.pubkey;
-        if (!root) {
-            notify('Войдите по ключу, чтобы построить сеть доверия', 'error');
-            return;
-        }
-        notify('Запрашиваю списки подписок у релеев…', 'info');
-        void store.loadTrustNetwork([root]).then(() => {
-            renderTrustDialog();
-            notify('Сеть доверия пересчитана', 'success');
-        });
+        void store.refreshCounterparties();
         return;
     }
-    if (target.id === 'reset-relays') {
-        store.updateSettings({ relays: DEFAULT_RELAYS });
-        notify('Список релеев восстановлен по умолчанию', 'info');
-        render();
+    if (target.id === 'reset-filters') {
+        store.updateSettings({ sort: 'trust' });
+        closeDialog('filters');
         return;
     }
     if (target.id === 'save-key') {
@@ -499,26 +615,37 @@ function resetComposer(): void {
     if (cancel) cancel.hidden = true;
 }
 
-async function toggleFollow(pubkey: string | undefined, button: HTMLElement): Promise<void> {
-    if (!pubkey) return;
-    if (!session.session) {
-        notify('Войдите по ключу, чтобы управлять доверием', 'error');
+async function submitReaction(button: HTMLButtonElement): Promise<void> {
+    const current = session.session;
+    if (!current) {
+        prepareLoginDialog();
+        openDialog('login');
         return;
     }
-    const added = session.toggleFollow(pubkey);
-    store.setOwnFollows(session.session.keyPair.publicKey, [...session.session.follows]);
-    notify(added ? 'Добавлено в вашу сеть доверия' : 'Убрано из вашей сети доверия', 'success');
-
-    // Публикуем обновлённый список подписок (NIP-02), чтобы сеть была общей для ваших устройств.
-    const contactList = session.buildContactListEvent(store.getSettings().relays[0] ?? '');
-    if (contactList) {
-        const signed = session.sign(contactList);
-        const report = await store.getPool().publish(signed);
-        if (!report.ok) notify('Список подписок сохранён локально, но релеи его не приняли', 'error');
+    const vote = button.dataset.reaction as Vote;
+    const comment = store.comment(button.dataset.commentId ?? '');
+    if (!comment || (vote !== '+' && vote !== '-')) return;
+    if (store.getSettings().relays.length === 0) {
+        openDialog('relays');
+        return;
     }
-
-    button.textContent = added ? 'Отписаться' : 'Доверять';
-    render();
+    const author = current.keyPair.publicKey;
+    const previous = store.reaction(comment.id, author);
+    const key = comment.id + author;
+    if (previous?.vote === vote || pendingVotes.has(key)) return;
+    pendingVotes.add(key);
+    button.disabled = true;
+    try {
+        const now = Math.floor(Date.now() / 1000);
+        const createdAt = Math.max(now, (previous?.event.created_at ?? 0) + 1);
+        const report = await store.publish(session.sign(buildReaction(comment, author, vote, createdAt)));
+        if (!report.ok) notify('Ни один релей не принял реакцию', 'error');
+    } catch {
+        notify('Не удалось отправить реакцию', 'error');
+    } finally {
+        pendingVotes.delete(key);
+        button.disabled = false;
+    }
 }
 
 function saveKeyCopy(): Promise<void> {
@@ -576,7 +703,7 @@ document.addEventListener('submit', (event) => {
         const title = titleInput?.value.trim() ?? '';
         closeDialog('new-topic');
         const destination = `#/thread/${encodeURIComponent(topic.id)}`;
-        if (title) sessionStorage.setItem(`topic-title:${topic.id}`, title);
+        if (title) store.rememberTopic(topic, title);
         if (location.hash === destination) render();
         else location.hash = destination;
         form.reset();
@@ -625,7 +752,7 @@ document.addEventListener('submit', (event) => {
         if (creating) creating.hidden = true;
         const tabs = document.querySelector<HTMLElement>('.tabs');
         if (tabs) tabs.hidden = true;
-        afterLogin();
+        afterLogin(true);
         return;
     }
 
@@ -649,32 +776,15 @@ document.addEventListener('submit', (event) => {
 
     if (form.id === 'profile-form') {
         event.preventDefault();
-        const nameInput = form.elements.namedItem('displayName') as HTMLInputElement | null;
-        const bioInput = form.elements.namedItem('bio') as HTMLTextAreaElement | null;
-        const name = nameInput?.value.trim() ?? '';
-        if (!name) {
-            nameInput?.setCustomValidity('Введите имя');
-            nameInput?.reportValidity();
-            return;
-        }
-        session.updateProfile({ name, about: bioInput?.value.trim() ?? '' });
-        const profileEvent = session.buildProfileEvent();
-        if (profileEvent) {
-            void store.getPool().publish(session.sign(profileEvent)).then((report) => {
-                notify(report.ok ? 'Профиль опубликован на релеях' : 'Профиль сохранён локально, релеи не ответили', report.ok ? 'success' : 'error');
-            });
-        }
-        closeDialog('profile');
-        render();
+        void submitProfile(form);
         return;
     }
 
     if (form.id === 'filter-form') {
         event.preventDefault();
         const sortSelect = form.elements.namedItem('sort') as HTMLSelectElement | null;
-        const hideInput = form.elements.namedItem('hideUntrusted') as HTMLInputElement | null;
         const sort = (sortSelect?.value ?? 'trust') as SortMode;
-        store.updateSettings({ sort, hideUntrusted: Boolean(hideInput?.checked) });
+        store.updateSettings({ sort });
         closeDialog('filters');
         render();
         return;
@@ -683,21 +793,13 @@ document.addEventListener('submit', (event) => {
     if (form.id === 'relay-form') {
         event.preventDefault();
         const input = form.elements.namedItem('url') as HTMLInputElement | null;
-        const normalised = RelayPool.normalise(input?.value ?? '');
+        const normalised = normaliseRelayUrl(input?.value ?? '');
         if (!normalised) {
-            input?.setCustomValidity('Адрес релея должен начинаться с wss://');
+            input?.setCustomValidity('Введите адрес wss:// или ws://');
             input?.reportValidity();
             return;
         }
-        const added = store.getPool().addAndConnect(normalised);
-        if (!added) {
-            notify('Такой релей уже есть в списке', 'error');
-            return;
-        }
-        store.updateSettings({ relays: [...store.getSettings().relays, normalised] });
-        if (input) input.value = '';
-        syncRelays();
-        notify('Релей добавлен', 'success');
+        if (addRelay(normalised) && input) input.value = '';
         return;
     }
 });
@@ -708,6 +810,7 @@ document.addEventListener('input', (event) => {
     if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
         target.setCustomValidity('');
     }
+    if (target?.id === 'relay-search') syncRelayCatalog();
     if (target?.id === 'comment-text' && target instanceof HTMLTextAreaElement) {
         const counter = document.querySelector('#comment-counter');
         if (counter) {
@@ -719,30 +822,56 @@ document.addEventListener('input', (event) => {
 
 document.addEventListener('change', (event) => {
     const target = event.target as HTMLElement | null;
-    if (target?.id === 'hide-untrusted' && target instanceof HTMLInputElement) {
-        store.updateSettings({ hideUntrusted: target.checked });
-        render();
-    }
     if (target?.id === 'key-saved' && target instanceof HTMLInputElement) {
         const button = document.querySelector<HTMLButtonElement>('#finish-login');
         if (button) button.disabled = !target.checked;
     }
 });
 
-function updateComposerHint(): void {
-    const hint = document.querySelector<HTMLElement>('#compose-identity');
-    if (!hint) return;
+async function submitProfile(form: HTMLFormElement): Promise<void> {
     const current = session.session;
     if (!current) return;
-    const required = requiredDifficulty(store.trust, current.keyPair.publicKey);
-    const elapsed = required <= 8 ? 0 : Math.max(1, Math.round(2 ** required / 150_000));
-    hint.textContent =
-        required <= 8
-            ? 'Отправка мгновенная: вам доверяют, проверка не нужна'
-            : required <= 10
-              ? 'Отправка займёт мгновение: вы в сети доверия'
-              : `Перед отправкой компьютер решит задачу, чтобы отсечь спам: примерно ${elapsed} с`;
-    hint.title = `Требуется ${required} бит доказательства работы (NIP-13)`;
+    const data = new FormData(form);
+    const name = String(data.get('displayName') ?? '').trim();
+    if (!name) {
+        notify('Введите имя', 'error');
+        return;
+    }
+    const didInput = form.querySelector<HTMLInputElement>('#profile-did');
+    const rawDid = didInput?.value.trim() ?? '';
+    const agentDid = parseAgentDid(rawDid) ?? undefined;
+    if (rawDid && !agentDid) {
+        didInput?.setCustomValidity('Введите DID вида did:cybercore:… или ссылку на кибервизитку');
+        didInput?.reportValidity();
+        return;
+    }
+    const pubkey = current.keyPair.publicKey;
+    const previous = store.profileEvent(pubkey);
+    const profile: Profile = {
+        ...(store.profiles.get(pubkey) ?? current.profile),
+        name, about: String(data.get('bio') ?? '').trim(), agentDid,
+    };
+    const createdAt = Math.max(Math.floor(Date.now() / 1000), (previous?.created_at ?? 0) + 1);
+    const event = session.buildProfileEvent(createdAt, profile, previous?.content);
+    const button = form.querySelector<HTMLButtonElement>('button[type="submit"]');
+    if (!event || !button || button.disabled) return;
+    button.disabled = true;
+    try {
+        const report = await store.publish(session.sign(event));
+        if (!report.ok) {
+            notify('Релеи не приняли профиль. Проверьте подключения и повторите сохранение.', 'error');
+            return;
+        }
+        if (session.session === current) {
+            session.updateProfile(profile);
+            closeDialog('profile');
+        }
+        notify('Профиль опубликован на релеях', 'success');
+    } catch {
+        notify('Не удалось опубликовать профиль', 'error');
+    } finally {
+        button.disabled = false;
+    }
 }
 
 async function submitComment(form: HTMLFormElement): Promise<void> {
@@ -757,6 +886,10 @@ async function submitComment(form: HTMLFormElement): Promise<void> {
     }
     const route = parseRoute();
     if (route.name !== 'thread' || !route.topic) return;
+    if (store.getSettings().relays.length === 0) {
+        openDialog('relays');
+        return;
+    }
 
     const parentId = form.dataset.parent || null;
     const parentPubkey = form.dataset.parentPubkey || null;
@@ -771,11 +904,11 @@ async function submitComment(form: HTMLFormElement): Promise<void> {
     const event = buildCommentEvent(draft, current.keyPair.publicKey);
     // Заголовок темы прикладываем к первому комментарию: так его увидят все, а не
     // только тот, кто открывал обсуждение.
-    const title = sessionStorage.getItem(`topic-title:${route.topic.id}`);
+    const title = store.topicTitle(route.topic);
     if (title && store.topicCount(route.topic) === 0) {
         event.tags.push(['title', title.slice(0, 100)]);
     }
-    const target = requiredDifficulty(store.trust, current.keyPair.publicKey);
+    const target = COMMENT_WORK_BITS;
 
     const publishButton = document.querySelector<HTMLButtonElement>('#publish-button');
     if (publishButton) publishButton.disabled = true;
@@ -800,6 +933,78 @@ async function submitComment(form: HTMLFormElement): Promise<void> {
 }
 
 /* ------------------------------------------------------------------- вход */
+
+function updateCyberCoreLogin(): void {
+    document.querySelectorAll<HTMLButtonElement>('[data-cybercore-login]').forEach((button) => {
+        button.disabled = !cyberCoreLogin || cyberCoreBusy;
+    });
+    const link = document.querySelector<HTMLButtonElement>('#link-cybercore');
+    if (link) link.hidden = !cyberCoreLogin;
+    const hint = document.querySelector<HTMLElement>('#cybercore-login-help');
+    if (hint && cyberCoreLogin) hint.textContent = 'DID и пароль вводятся на странице CyberCore.';
+}
+
+async function startCyberCoreLogin(linking: boolean): Promise<void> {
+    if (!cyberCoreLogin || cyberCoreBusy) return;
+    const current = session.session;
+    if (linking && !current) return;
+    const didInput = document.querySelector<HTMLInputElement>('#profile-did');
+    const enteredDid = linking ? didInput?.value.trim() : undefined;
+    const expectedDid = parseAgentDid(enteredDid) ?? undefined;
+    if (enteredDid && !expectedDid) {
+        didInput?.setCustomValidity('Введите DID или ссылку на кибервизитку');
+        didInput?.reportValidity();
+        return;
+    }
+    cyberCoreBusy = true;
+    updateCyberCoreLogin();
+    try {
+        const authorization = await beginCyberCoreLogin(cyberCoreLogin, new URL(location.href), sessionStorage, {
+            linkPubkey: linking ? current?.keyPair.publicKey : undefined,
+            expectedDid,
+        });
+        location.assign(authorization.href);
+    } catch (error) {
+        notify(error instanceof CyberCoreLoginError ? error.message
+            : 'Не удалось открыть вход CyberCore. Проверьте настройки провайдера.', 'error');
+    } finally {
+        cyberCoreBusy = false;
+        updateCyberCoreLogin();
+    }
+}
+
+async function finishCyberCoreLogin(page: URL): Promise<void> {
+    const current = session.session;
+    try {
+        if (!cyberCoreLogin) throw new CyberCoreLoginError('Вход через CyberCore в этой сборке не настроен');
+        const identity = await completeCyberCoreLogin(cyberCoreLogin, page, sessionStorage);
+        if (identity.linkPubkey && current?.keyPair.publicKey !== identity.linkPubkey) {
+            throw new CyberCoreLoginError('Исходный профиль Nostr недоступен. Повторите привязку из профиля.');
+        }
+        const signingKey = await cyberCoreSigningKey(
+            cache, cyberCoreLogin.issuer.href, identity.did,
+            identity.linkPubkey ? current?.keyPair.secretKey : undefined,
+        );
+        if (session.session !== current) throw new CyberCoreLoginError('Профиль изменился во время входа. Повторите вход.');
+        const profile: Profile = identity.linkPubkey && current
+            ? { ...current.profile, agentDid: identity.did }
+            : { name: identity.name, about: '', agentDid: identity.did };
+        session.login(signingKey, profile, identity.did);
+        const returned = withoutCyberCoreResponse(page);
+        returned.hash = identity.hash;
+        history.replaceState(history.state, '', returned);
+        afterLogin();
+        closeDialog('login');
+        closeDialog('profile');
+        notify('Вход через CyberCore подтверждён', 'success');
+    } catch (error) {
+        notify(error instanceof CyberCoreLoginError || error instanceof CyberCoreKeyConflict
+            ? error.message : 'Не удалось проверить вход через CyberCore или открыть локальный ключ Nostr.', 'error');
+    } finally {
+        cyberCoreBusy = false;
+        updateCyberCoreLogin();
+    }
+}
 
 function prepareLoginDialog(): void {
     const panels = document.querySelectorAll<HTMLElement>('[data-panel]');
@@ -852,25 +1057,21 @@ document.addEventListener('click', (event) => {
     }
 });
 
-/** После входа: профиль, граф подписок, корень доверия. */
-function afterLogin(): void {
+function afterLogin(created = false): void {
     const current = session.session;
     if (!current) return;
     const pubkey = current.keyPair.publicKey;
-    store.setRoot(pubkey);
+    void store.loadSavedProfile(pubkey);
     store.requestProfile(pubkey);
 
-    if (current.profile.name) {
+    if (created) {
         const profileEvent = session.buildProfileEvent();
         if (profileEvent) {
             const signed = signEvent(profileEvent, current.keyPair.secretKey);
-            void store.getPool().publish(signed);
+            void store.publish(signed);
         }
     }
 
-    // Свой профиль читаем из сети, если локально он пуст.
-    if (current.follows.length > 0) store.setOwnFollows(pubkey, current.follows);
-    void store.loadTrustNetwork([pubkey]);
     render();
 }
 
@@ -894,6 +1095,7 @@ window.addEventListener('beforeunload', () => {
     miner.terminate();
 });
 
+updateCyberCoreLogin();
 render();
 
 void store
@@ -902,13 +1104,8 @@ void store
         // Разблокированный ключ живёт до закрытия вкладки: перезагрузка не
         // должна выкидывать из профиля.
         const restored = session.restoreFromTab();
-        if (restored) {
-            store.setRoot(restored.keyPair.publicKey);
-            if (restored.profile.name || restored.follows.length > 0) {
-                store.setOwnFollows(restored.keyPair.publicKey, restored.follows);
-            }
-            store.requestProfile(restored.keyPair.publicKey);
-        }
+        if (restored) afterLogin();
+        if (cyberCoreCallback) void finishCyberCoreLogin(initialPage);
         const stored = readStoredSession();
         if (stored) {
             const restore = document.querySelector<HTMLButtonElement>('#restore-link');
@@ -923,7 +1120,7 @@ void store
 // Экспорт для отладки в консоли браузера.
 declare global {
     interface Window {
-        __akim?: { store: Store; session: SessionManager };
+        __akim?: { store: Store };
     }
 }
-window.__akim = { store, session };
+window.__akim = { store };

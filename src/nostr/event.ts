@@ -33,8 +33,14 @@ export interface UnsignedEvent {
 
 export const KIND_PROFILE = 0;
 export const KIND_NOTE = 1;
-export const KIND_CONTACT_LIST = 3;
+export const KIND_REACTION = 7;
 export const KIND_COMMENT = 1111;
+
+/** Общий порядок для заменяемых событий и голоса одного автора. */
+export function isNewerEvent(incoming: NostrEvent, previous: NostrEvent | undefined): boolean {
+  return !previous || incoming.created_at > previous.created_at
+    || (incoming.created_at === previous.created_at && incoming.id < previous.id);
+}
 
 const ESCAPES: Record<string, string> = {
   '\n': '\\n',

@@ -1,8 +1,10 @@
 // @vitest-environment happy-dom
 import { describe, expect, it, vi } from 'vitest';
 import { normaliseTopicUrl } from '../../src/lib/topic';
+import { RelayPool } from '../../src/nostr/relay';
 import { SessionManager } from '../../src/state/session';
 import { Store } from '../../src/state/store';
+import { EventCache } from '../../src/storage/cache';
 import {
   countTree,
   renderAbout,
@@ -18,10 +20,8 @@ import type { ServerContext } from '../../src/ui/context';
 
 function context(): ServerContext {
   const store = new Store(
-    { relays: [], sort: 'trust', hideUntrusted: false, showLowWork: true },
-    () => {
-      throw new Error('WebSocket не нужен в этом тесте');
-    },
+    { relays: [], sort: 'trust' },
+    { relay: new RelayPool([]), cache: new EventCache() },
   );
   const session = new SessionManager();
   return { store, session, notify: vi.fn() };
@@ -67,13 +67,13 @@ describe('экраны рендерятся без исключений', () => 
     expect(renderAbout(ctx)).toContain('Как работает Ветка');
     expect(renderTrust(ctx)).toContain('Войти по ключу');
     ctx.session.create({ name: 'Я', about: '' });
-    expect(renderTrust(ctx)).toContain('узлов в графе');
+    expect(renderTrust(ctx)).toContain('Нет данных');
   });
 
-  it('пустой список комментариев', () => {
+  it('пустой список без релеев предлагает выбрать релей', () => {
     const ctx = context();
     const topic = normaliseTopicUrl('https://example.com/a')!;
-    expect(renderCommentList(ctx, [], topic)).toContain('Комментариев пока нет');
+    expect(renderCommentList(ctx, [], topic)).toContain('Выберите релей');
   });
 
   it('экранирует пользовательский текст', () => {
@@ -86,7 +86,7 @@ describe('экраны рендерятся без исключений', () => 
     expect(evil === null || !renderTopic(ctx, evil).includes('<script>alert')).toBe(true);
   });
 
-  it('без входа уровни доверия не показываются', () => {
+  it('без входа неизвестное доверие и счётчики реакций видны', () => {
     const ctx = context();
     const topic = normaliseTopicUrl('https://example.com/a')!;
     const id = 'd'.repeat(64);
@@ -94,38 +94,31 @@ describe('экраны рендерятся без исключений', () => 
       event: { id, pubkey: 'a'.repeat(64), created_at: 1, kind: 1111, tags: [], content: 'текст', sig: 'b'.repeat(128) },
       parsed: { id, pubkey: 'a'.repeat(64), createdAt: 1, content: 'текст', parentId: null, parentPubkey: null, topic: topic.id, topicKind: 'web', title: null },
       difficulty: 8,
-      required: 20,
-      standing: { trust: 0, distance: -1, tier: 'unknown' },
-      admission: { accepted: false, difficulty: 8, required: 20, reason: 'insufficient-work' },
-      score: 0,
+      counterparties: null,
       replies: [],
     };
     const html = renderCommentList(ctx, [view], topic);
-    expect(html).not.toContain('неизвестный');
-    expect(html).not.toContain('мало работы');
-    // Работа всё равно видна: это факт о событии, а не оценка доверия.
+    expect(html).toContain('Нет данных');
+    expect(html).toContain('data-reaction="+"');
+    expect(html).toContain('data-reaction="-"');
     expect(html).toContain('8 бит');
   });
 
-  it('со входом уровни доверия и пометки возвращаются', () => {
+  it('после входа неизвестное доверие по-прежнему отображается', () => {
     const ctx = context();
-    const created = ctx.session.create({ name: 'Я', about: '' });
-    ctx.store.setRoot(created.keyPair.publicKey);
+    ctx.session.create({ name: 'Я', about: '' });
     const topic = normaliseTopicUrl('https://example.com/a')!;
     const id = 'e'.repeat(64);
     const view: CommentView = {
       event: { id, pubkey: 'a'.repeat(64), created_at: 1, kind: 1111, tags: [], content: 'текст', sig: 'b'.repeat(128) },
       parsed: { id, pubkey: 'a'.repeat(64), createdAt: 1, content: 'текст', parentId: null, parentPubkey: null, topic: topic.id, topicKind: 'web', title: null },
       difficulty: 4,
-      required: 20,
-      standing: { trust: 0, distance: -1, tier: 'unknown' },
-      admission: { accepted: false, difficulty: 4, required: 20, reason: 'insufficient-work' },
-      score: 0,
+      counterparties: null,
       replies: [],
     };
     const html = renderCommentList(ctx, [view], topic);
-    expect(html).toContain('неизвестный');
-    expect(html).toContain('мало работы');
+    expect(html).toContain('Нет данных');
+    expect(html).toContain('aria-pressed="false"');
   });
 
   it('обрезает дерево по бюджету, сохраняя структуру', () => {
@@ -152,10 +145,7 @@ describe('экраны рендерятся без исключений', () => 
         title: null,
       },
       difficulty: 0,
-      required: 8,
-      standing: { trust: 0, distance: -1, tier: 'unknown' },
-      admission: { accepted: false, difficulty: 0, required: 8, reason: 'no-work' },
-      score: 0,
+      counterparties: null,
       replies,
     });
 
@@ -179,10 +169,7 @@ describe('экраны рендерятся без исключений', () => 
       event: { id, pubkey: 'a'.repeat(64), created_at: 1, kind: 1111, tags: [], content: id, sig: 'b'.repeat(128) },
       parsed: { id, pubkey: 'a'.repeat(64), createdAt: 1, content: id, parentId: null, parentPubkey: null, topic: topic.id, topicKind: 'web', title: null },
       difficulty: 0,
-      required: 8,
-      standing: { trust: 0, distance: -1, tier: 'unknown' },
-      admission: { accepted: false, difficulty: 0, required: 8, reason: 'no-work' },
-      score: 0,
+      counterparties: null,
       replies: [],
     });
     const views = Array.from({ length: 10 }, (_, index) => makeView(`${index}`.padStart(64, 'c')));

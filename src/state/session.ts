@@ -7,7 +7,7 @@
  * он держится в памяти модуля и никуда не передаётся.
  */
 
-import { KIND_CONTACT_LIST, KIND_PROFILE, signEvent, type NostrEvent, type UnsignedEvent } from '../nostr/event';
+import { KIND_PROFILE, signEvent, type NostrEvent, type UnsignedEvent } from '../nostr/event';
 import {
   createKeyPair,
   decryptSecret,
@@ -17,7 +17,7 @@ import {
   type EncryptedSecret,
   type KeyPair,
 } from '../nostr/keys';
-import type { RelayPool } from '../nostr/relay';
+import { parseAgentDid } from '../trust/counterparties';
 
 export interface Profile {
   name: string;
@@ -25,24 +25,26 @@ export interface Profile {
   picture?: string;
   /** Подпись, которую пользователь дал сам себе в профиле. */
   nip05?: string;
+  agentDid?: string;
 }
 
 export interface Session {
   keyPair: KeyPair;
   profile: Profile;
-  /** Те, кого вы читаете: образуют корень доверия. */
-  follows: string[];
   /** Есть ли у ключа зашифрованная копия в браузере. */
   persisted: boolean;
+  cyberCoreDid?: string;
 }
 
 const STORAGE_KEY = 'akim-web.session';
 const TAB_KEY = 'akim-web.tab-key';
+const TAB_PROFILE = 'akim-web.tab-profile';
 
 export interface StoredSession {
   encrypted: EncryptedSecret;
   profile: Profile;
-  follows: string[];
+  /** Сохраняем поле старых резервных копий при обновлении профиля. */
+  follows?: string[];
 }
 
 interface SessionStorageLike {
@@ -95,11 +97,13 @@ export function clearStoredSession(): void {
 
 function sanitiseProfile(raw: unknown): Profile {
   const source = (raw ?? {}) as Partial<Profile>;
+  const agentDid = parseAgentDid(source.agentDid);
   return {
     name: typeof source.name === 'string' ? source.name.slice(0, 64) : '',
     about: typeof source.about === 'string' ? source.about.slice(0, 1000) : '',
     ...(typeof source.picture === 'string' ? { picture: source.picture.slice(0, 2048) } : {}),
     ...(typeof source.nip05 === 'string' ? { nip05: source.nip05.slice(0, 256) } : {}),
+    ...(agentDid ? { agentDid } : {}),
   };
 }
 
@@ -126,20 +130,20 @@ export class SessionManager {
   /** Создаёт новый ключ. Секрет возвращается один раз — его нужно сохранить. */
   create(profile: Profile): Session {
     const keyPair = createKeyPair();
-    this.current = { keyPair, profile: sanitiseProfile(profile), follows: [], persisted: false };
+    this.current = { keyPair, profile: sanitiseProfile(profile), persisted: false };
     this.rememberInTab(keyPair.secretKey);
     this.emit();
     return this.current;
   }
 
   /** Вход существующим ключом. */
-  login(secretKey: string, profile: Profile, follows: string[] = []): Session {
+  login(secretKey: string, profile: Profile, cyberCoreDid?: string): Session {
     const keyPair = keyPairFromSecret(secretKey);
     this.current = {
       keyPair,
       profile: sanitiseProfile(profile),
-      follows: [...new Set(follows)],
       persisted: false,
+      cyberCoreDid,
     };
     this.rememberInTab(secretKey);
     this.emit();
@@ -153,7 +157,7 @@ export class SessionManager {
     if (!secret) return null;
     const keyPair = keyPairFromSecret(secret);
     if (keyPair.npub !== stored.encrypted.npub) return null;
-    this.current = { keyPair, profile: stored.profile, follows: stored.follows, persisted: true };
+    this.current = { keyPair, profile: stored.profile, persisted: true };
     this.rememberInTab(secret);
     this.emit();
     return this.current;
@@ -168,6 +172,10 @@ export class SessionManager {
   private rememberInTab(secretKey: string): void {
     try {
       sessionStorage.setItem(TAB_KEY, secretKey);
+      if (this.current) {
+        const { keyPair, profile, cyberCoreDid } = this.current;
+        sessionStorage.setItem(TAB_PROFILE, JSON.stringify({ pubkey: keyPair.publicKey, profile, cyberCoreDid }));
+      }
     } catch {
       /* приватный режим: работаем без запоминания */
     }
@@ -182,26 +190,44 @@ export class SessionManager {
       return null;
     }
     if (!secretKey) return null;
+    const keyPair = keyPairFromSecret(secretKey);
     const stored = readStoredSession();
-    const profile = stored?.profile ?? { name: '', about: '' };
-    const follows = stored?.follows ?? [];
-    this.current = { keyPair: keyPairFromSecret(secretKey), profile, follows, persisted: Boolean(stored) };
+    const sameKey = stored?.encrypted.npub === keyPair.npub;
+    let profile = stored && sameKey ? stored.profile : { name: '', about: '' };
+    let cyberCoreDid: string | undefined;
+    try {
+      const tab = JSON.parse(sessionStorage.getItem(TAB_PROFILE) ?? 'null') as {
+        pubkey?: string;
+        profile?: unknown;
+        cyberCoreDid?: unknown;
+      } | null;
+      if (tab?.pubkey === keyPair.publicKey) {
+        profile = sanitiseProfile(tab.profile);
+        cyberCoreDid = parseAgentDid(tab.cyberCoreDid) ?? undefined;
+      }
+    } catch {
+      /* Повреждённые метаданные вкладки можно восстановить с релея. */
+    }
+    this.current = { keyPair, profile, persisted: sameKey, cyberCoreDid };
     this.emit();
     return this.current;
   }
 
   /** Сохраняет зашифрованную копию ключа в браузере. */
   async persist(password: string): Promise<boolean> {
-    if (!this.current) return false;
+    const current = this.current;
+    if (!current) return false;
     if (password.length < 8) return false;
-    const encrypted = await encryptSecret(this.current.keyPair.secretKey, password);
+    const encrypted = await encryptSecret(current.keyPair.secretKey, password);
+    if (this.current !== current) return false;
+    const previous = readStoredSession();
     const payload: StoredSession = {
       encrypted,
-      profile: this.current.profile,
-      follows: this.current.follows,
+      profile: current.profile,
+      follows: previous?.encrypted.npub === encrypted.npub ? previous.follows : undefined,
     };
     storage.setItem(STORAGE_KEY, JSON.stringify(payload));
-    this.current.persisted = true;
+    current.persisted = true;
     this.emit();
     return true;
   }
@@ -209,52 +235,34 @@ export class SessionManager {
   updateProfile(profile: Partial<Profile>): void {
     if (!this.current) return;
     this.current.profile = sanitiseProfile({ ...this.current.profile, ...profile });
+    this.rememberInTab(this.current.keyPair.secretKey);
     this.persistMetadata();
     this.emit();
-  }
-
-  setFollows(follows: string[]): void {
-    if (!this.current) return;
-    this.current.follows = [...new Set(follows)];
-    this.persistMetadata();
-    this.emit();
-  }
-
-  toggleFollow(pubkey: string): boolean {
-    if (!this.current) return false;
-    const set = new Set(this.current.follows);
-    const added = !set.has(pubkey);
-    if (added) set.add(pubkey);
-    else set.delete(pubkey);
-    this.current.follows = Array.from(set);
-    this.persistMetadata();
-    this.emit();
-    return added;
   }
 
   logout(): void {
     this.current = null;
     try {
       sessionStorage.removeItem(TAB_KEY);
+      sessionStorage.removeItem(TAB_PROFILE);
     } catch {
       /* приватный режим */
     }
     this.emit();
   }
 
-  /** Обновляет профиль и список подписок в сохранённой копии, не трогая ключ. */
+  /** Обновляет метаданные сохранённой копии того же ключа. */
   private persistMetadata(): void {
     if (!this.current || !this.current.persisted) return;
     const stored = readStoredSession();
-    if (!stored) return;
-    storage.setItem(
-      STORAGE_KEY,
-      JSON.stringify({
-        ...stored,
-        profile: this.current.profile,
-        follows: this.current.follows,
-      } satisfies StoredSession),
-    );
+    if (stored?.encrypted.npub !== this.current.keyPair.npub) return;
+    try {
+      storage.setItem(STORAGE_KEY, JSON.stringify({
+        ...stored, profile: this.current.profile,
+      } satisfies StoredSession));
+    } catch {
+      /* Опубликованный профиль можно восстановить с релея. */
+    }
   }
 
   npub(): string | null {
@@ -262,30 +270,24 @@ export class SessionManager {
   }
 
   /** Событие профиля (kind 0). */
-  buildProfileEvent(createdAt = Math.floor(Date.now() / 1000)): UnsignedEvent | null {
-    if (!this.current) return null;
-    const { profile, keyPair } = this.current;
+  buildProfileEvent(
+    createdAt = Math.floor(Date.now() / 1000),
+    profile = this.current?.profile,
+    previousContent?: string,
+  ): UnsignedEvent | null {
+    if (!this.current || !profile) return null;
+    const { keyPair } = this.current;
+    const metadata = { ...readProfileMetadata(previousContent), name: profile.name, about: profile.about };
+    if ('display_name' in metadata) metadata.display_name = profile.name;
+    if (profile.picture) Object.assign(metadata, { picture: profile.picture });
+    if (profile.nip05) Object.assign(metadata, { nip05: profile.nip05 });
+    Object.assign(metadata, { cybercore_did: profile.agentDid });
     return {
       pubkey: keyPair.publicKey,
       created_at: createdAt,
       kind: KIND_PROFILE,
       tags: [],
-      content: JSON.stringify({ name: profile.name, about: profile.about, ...(profile.picture ? { picture: profile.picture } : {}) }),
-    };
-  }
-
-  /** Событие списка подписок (kind 3) — основа сети доверия. */
-  buildContactListEvent(
-    relayHint = '',
-    createdAt = Math.floor(Date.now() / 1000),
-  ): UnsignedEvent | null {
-    if (!this.current) return null;
-    return {
-      pubkey: this.current.keyPair.publicKey,
-      created_at: createdAt,
-      kind: KIND_CONTACT_LIST,
-      tags: this.current.follows.map((pubkey) => ['p', pubkey, relayHint]),
-      content: '',
+      content: JSON.stringify(metadata),
     };
   }
 
@@ -295,34 +297,26 @@ export class SessionManager {
   }
 }
 
-/** Разбор kind 0 в профиль. */
-export function parseProfileContent(content: string): Profile {
+function readProfileMetadata(content: string | undefined): Record<string, unknown> {
   try {
-    const parsed = JSON.parse(content) as Record<string, unknown>;
-    return sanitiseProfile({
-      name: typeof parsed.display_name === 'string' ? parsed.display_name : parsed.name,
-      about: typeof parsed.about === 'string' ? parsed.about : '',
-      picture: typeof parsed.picture === 'string' ? parsed.picture : undefined,
-      nip05: typeof parsed.nip05 === 'string' ? parsed.nip05 : undefined,
-    });
+    const metadata: unknown = JSON.parse(content ?? '{}');
+    return metadata && typeof metadata === 'object' && !Array.isArray(metadata)
+      ? metadata as Record<string, unknown> : {};
   } catch {
-    return { name: '', about: '' };
+    return {};
   }
 }
 
-/** Разбор kind 3 в список подписок. */
-export function parseContactList(event: NostrEvent): string[] {
-  const follows: string[] = [];
-  for (const tag of event.tags) {
-    if (tag[0] === 'p' && typeof tag[1] === 'string' && tag[1].length === 64) follows.push(tag[1]);
-  }
-  return follows;
+/** Разбор kind 0 в профиль. */
+export function parseProfileContent(content: string): Profile {
+  const parsed = readProfileMetadata(content);
+  return sanitiseProfile({
+    name: typeof parsed.display_name === 'string' ? parsed.display_name : parsed.name,
+    about: parsed.about,
+    picture: parsed.picture,
+    nip05: parsed.nip05,
+    agentDid: parsed.cybercore_did,
+  });
 }
 
 export const npubOf = encodeNpub;
-
-/** Публикует подписанное событие и сообщает, принял ли его хоть один релей. */
-export async function publishEvent(pool: RelayPool, event: NostrEvent): Promise<boolean> {
-  const report = await pool.publish(event);
-  return report.ok;
-}

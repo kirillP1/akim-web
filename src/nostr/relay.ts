@@ -6,28 +6,12 @@
  *  - входящие события проходят криптографическую проверку до попадания в кэш;
  *  - событие считается опубликованным, только если хотя бы один релей ответил OK;
  *  - при разрыве — экспоненциальная задержка и восстановление подписок;
- *  - релей, который не отвечает, помечается и перестаёт тормозить интерфейс
- *    (запросы всё равно идут параллельно, ждём первый успех).
+ *  - публикации идут параллельно, ожидание ответов ограничено таймаутом.
  */
 
 import { verifyEvent, type NostrEvent } from './event';
-
-export type RelayStatus = 'idle' | 'connecting' | 'open' | 'closed' | 'error';
-
-export interface RelayState {
-  url: string;
-  status: RelayStatus;
-  /** Последняя ошибка для отображения. */
-  error: string | null;
-  /** Сколько событий получено. */
-  received: number;
-  /** Сколько попыток переподключения. */
-  attempts: number;
-  /** Время последнего успешного сообщения. */
-  lastMessageAt: number | null;
-  /** Задержка ответа на EOSE, мс. */
-  latencyMs: number | null;
-}
+import { MAX_RELAYS, normaliseRelayUrl } from '../lib/relay-url';
+import type { EventTransport, PublishAck, PublishReport, RelayState, SubscriptionHandle } from '../state/ports';
 
 export type RelayEvent = (event: NostrEvent, relay: string) => void;
 
@@ -41,35 +25,16 @@ export interface RelayPoolOptions {
   onState?: (state: RelayState) => void;
 }
 
-export interface SubscriptionHandle {
-  id: string;
-  close: () => void;
-}
-
 const RECONNECT_BASE_MS = 800;
 const RECONNECT_MAX_MS = 30_000;
 const SOCKET_TIMEOUT_MS = 12_000;
 
-function normaliseRelayUrl(raw: string): string | null {
-  const text = raw.trim();
-  if (!text) return null;
-  let url: URL;
-  try {
-    url = new URL(text.includes('://') ? text : `wss://${text}`);
-  } catch {
-    return null;
-  }
-  if (url.protocol !== 'wss:' && url.protocol !== 'ws:') return null;
-  if (!url.hostname.includes('.')) return null;
-  url.hash = '';
-  return url.toString().replace(/\/$/, '');
-}
-
-export class RelayPool {
+export class RelayPool implements EventTransport {
   private readonly relays = new Map<string, RelayState>();
   private readonly sockets = new Map<string, WebSocket>();
-  private readonly subscriptions = new Map<string, { filters: unknown[]; relays: Set<string> }>();
+  private readonly subscriptions = new Map<string, { filters: unknown[]; relays: Set<string>; allRelays: boolean }>();
   private readonly eventHandlers = new Set<RelayEvent>();
+  private readonly stateHandlers = new Set<(state: RelayState) => void>();
   private readonly eoseHandlers = new Set<(subId: string, relay: string) => void>();
   private readonly reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly options: RelayPoolOptions;
@@ -88,7 +53,7 @@ export class RelayPool {
     const normalised = normaliseRelayUrl(url);
     if (!normalised) return false;
     if (this.relays.has(normalised)) return false;
-    if (this.relays.size >= (this.options.maxRelays ?? 24)) return false;
+    if (this.relays.size >= (this.options.maxRelays ?? MAX_RELAYS)) return false;
     this.relays.set(normalised, {
       url: normalised,
       status: 'idle',
@@ -98,6 +63,9 @@ export class RelayPool {
       lastMessageAt: null,
       latencyMs: null,
     });
+    for (const subscription of this.subscriptions.values()) {
+      if (subscription.allRelays) subscription.relays.add(normalised);
+    }
     this.emitState(normalised);
     return true;
   }
@@ -105,9 +73,12 @@ export class RelayPool {
   removeRelay(url: string): void {
     const normalised = normaliseRelayUrl(url);
     if (!normalised) return;
+    clearTimeout(this.reconnectTimers.get(normalised));
+    this.reconnectTimers.delete(normalised);
     this.closeSocket(normalised);
     this.relays.delete(normalised);
     for (const subscription of this.subscriptions.values()) subscription.relays.delete(normalised);
+    this.markDisconnected(normalised);
   }
 
   /** Подключение ко всем известным релеям. */
@@ -144,6 +115,11 @@ export class RelayPool {
     return () => this.eventHandlers.delete(handler);
   }
 
+  onState(handler: (state: RelayState) => void): () => void {
+    this.stateHandlers.add(handler);
+    return () => this.stateHandlers.delete(handler);
+  }
+
   onEose(handler: (subId: string, relay: string) => void): () => void {
     this.eoseHandlers.add(handler);
     return () => this.eoseHandlers.delete(handler);
@@ -158,7 +134,7 @@ export class RelayPool {
       const normalised = normaliseRelayUrl(url);
       if (normalised && this.relays.has(normalised)) relays.add(normalised);
     }
-    this.subscriptions.set(id, { filters, relays });
+    this.subscriptions.set(id, { filters, relays, allRelays: relayUrls === undefined });
     for (const url of relays) this.sendSubscribe(url, id, filters);
     return { id, close: () => this.unsubscribe(id) };
   }
@@ -174,10 +150,13 @@ export class RelayPool {
    * Публикация события. Ждёт подтверждений OK, пока не выйдет таймаут или не
    * ответят все подключённые релеи. resolved=ok, если хотя бы один релей принял.
    */
-  async publish(event: NostrEvent, timeoutMs = 6000): Promise<PublishReport> {
-    const message = ['EVENT', event];
+  publish(event: NostrEvent, timeoutMs = 6000): Promise<PublishReport> {
+    const pending = this.pendingPublishes.get(event.id);
+    if (pending) return pending.report;
+
     const results = new Map<string, PublishAck>();
     const awaiting = new Set<string>();
+    const total = this.relays.size;
 
     for (const [url, state] of this.relays) {
       if (state.status !== 'open') {
@@ -185,33 +164,26 @@ export class RelayPool {
         continue;
       }
       awaiting.add(url);
-      this.sendJson(url, message);
     }
 
-    if (awaiting.size === 0) {
-      return {
+    const report = (accepted: number): PublishReport => ({
         id: event.id,
-        ok: false,
-        accepted: 0,
-        total: this.relays.size,
+        ok: accepted > 0,
+        accepted,
+        total,
         results: Array.from(results.values()),
-      };
-    }
-
-    await new Promise<void>((resolve) => {
-      const entry: PendingPublish = { awaiting, results, resolve, timer: 0 };
-      entry.timer = setTimeout(() => this.finishPublish(event.id), timeoutMs);
-      this.pendingPublishes.set(event.id, entry);
     });
+    if (awaiting.size === 0) return Promise.resolve(report(0));
 
-    const accepted = Array.from(results.values()).filter((result) => result.ok).length;
-    return {
-      id: event.id,
-      ok: accepted > 0,
-      accepted,
-      total: this.relays.size,
-      results: Array.from(results.values()),
-    };
+    let resolveReport!: (value: PublishReport) => void;
+    const promise = new Promise<PublishReport>((resolve) => { resolveReport = resolve; });
+    const timer = setTimeout(() => this.finishPublish(event.id), timeoutMs);
+    this.pendingPublishes.set(event.id, {
+      awaiting, results, timer, report: promise,
+      resolve: () => resolveReport(report(Array.from(results.values()).filter((result) => result.ok).length)),
+    });
+    for (const url of awaiting) this.sendJson(url, ['EVENT', event]);
+    return promise;
   }
 
   private readonly pendingPublishes = new Map<string, PendingPublish>();
@@ -232,6 +204,14 @@ export class RelayPool {
     }
     entry.awaiting.clear();
     entry.resolve();
+  }
+
+  private markDisconnected(url: string): void {
+    for (const [id, entry] of this.pendingPublishes) {
+      if (!entry.awaiting.delete(url)) continue;
+      entry.results.set(url, { relay: url, ok: false, message: 'connection closed' });
+      if (entry.awaiting.size === 0) this.finishPublish(id);
+    }
   }
 
   close(): void {
@@ -294,6 +274,7 @@ export class RelayPool {
     socket.onclose = () => {
       clearTimeout(timeout);
       this.sockets.delete(url);
+      this.markDisconnected(url);
       if (this.closed) return;
       this.updateState(url, { status: 'closed' });
       this.scheduleReconnect(url);
@@ -356,6 +337,7 @@ export class RelayPool {
     const [type] = data;
 
     if (type === 'EVENT' && data.length >= 3) {
+      if (typeof data[1] !== 'string' || !this.subscriptions.get(data[1])?.relays.has(url)) return;
       const event = data[2];
       if (!verifyEvent(event)) return;
       const state = this.relays.get(url);
@@ -377,7 +359,8 @@ export class RelayPool {
         params: typeof data[4] === 'string' ? data[4] : undefined,
       };
       const entry = this.pendingPublishes.get(data[1]);
-      if (!entry) return;
+      if (!entry?.awaiting.has(url)) return;
+      this.updateState(url, { error: ack.ok ? null : explainAck(ack) });
       entry.results.set(url, ack);
       entry.awaiting.delete(url);
       if (entry.awaiting.size === 0) this.finishPublish(data[1]);
@@ -405,30 +388,19 @@ export class RelayPool {
 
   private emitState(url: string): void {
     const state = this.relays.get(url);
-    if (state && this.options.onState) this.options.onState({ ...state });
+    if (!state) return;
+    const snapshot = { ...state };
+    this.options.onState?.(snapshot);
+    for (const handler of this.stateHandlers) handler(snapshot);
   }
 }
 
-export interface PublishAck {
-  relay: string;
-  ok: boolean;
-  message: string;
-  params?: string;
-}
-
 interface PendingPublish {
+  report: Promise<PublishReport>;
   awaiting: Set<string>;
   results: Map<string, PublishAck>;
   resolve: () => void;
   timer: ReturnType<typeof setTimeout> | 0;
-}
-
-export interface PublishReport {
-  id: string;
-  ok: boolean;
-  accepted: number;
-  total: number;
-  results: PublishAck[];
 }
 
 /** Понятное объяснение отказа релея. */

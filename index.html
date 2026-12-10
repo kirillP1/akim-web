@@ -37,8 +37,12 @@
 
     <dialog id="login" aria-labelledby="login-title">
         <form method="dialog" class="dialog-close"><button class="quiet" aria-label="Закрыть">×</button></form>
-        <h2 id="login-title">Вход по ключу</h2>
-        <p>Ключ — это ваша учётная запись. Он не хранится на сервере: подпись проверяется математикой, а не чьим-то согласием.</p>
+        <h2 id="login-title">Вход в «Ветку»</h2>
+        <div class="cybercore-login">
+            <button type="button" class="button secondary" id="login-cybercore" data-cybercore-login
+                aria-describedby="cybercore-login-help" disabled>Войти через CyberCore</button>
+            <p class="hint" id="cybercore-login-help">Вход через CyberCore требует подключения провайдера.</p>
+        </div>
 
         <div class="tabs" role="tablist" aria-label="Способ входа">
             <button class="tab is-active" type="button" role="tab" aria-selected="true" data-tab="existing">У меня есть ключ</button>
@@ -101,6 +105,15 @@
             <input class="wide" id="profile-name" name="displayName" autocomplete="nickname" maxlength="32" required>
             <label for="profile-bio">О себе</label>
             <textarea id="profile-bio" name="bio" maxlength="500" placeholder="Коротко о себе"></textarea>
+            <label for="profile-did">Агент CyberCore (необязательно)</label>
+            <input class="wide" id="profile-did" name="agentDid" maxlength="650" spellcheck="false"
+                placeholder="did:cybercore:… или ссылка на кибервизитку" aria-describedby="profile-did-help">
+            <p class="hint" id="profile-did-help">DID будет опубликован в вашем профиле Nostr. Для учёта доверия добавьте строку ниже отдельной строкой в описание своей публичной кибервизитки.</p>
+            <code class="source-url agent-proof" id="profile-agent-proof"></code>
+            <div class="row profile-actions">
+                <button class="button secondary" id="link-cybercore" data-cybercore-login="link"
+                    type="button" hidden disabled>Подтвердить агента через CyberCore</button>
+            </div>
             <h3>Безопасность ключа</h3>
             <p class="hint">Сохраните зашифрованную копию ключа в этом браузере, чтобы не вводить nsec каждый раз.</p>
             <label for="profile-password">Пароль для локальной копии</label>
@@ -135,14 +148,11 @@
         <form id="filter-form">
             <label for="sort">Порядок в каждой ветке</label>
             <select id="sort" name="sort">
-                <option value="trust">По доверию и работе</option>
+                <option value="trust">По числу контрагентов</option>
                 <option value="newest">Сначала новые</option>
                 <option value="oldest">Сначала старые</option>
                 <option value="work">По доказательству работы</option>
             </select>
-            <label class="checkbox-row" for="hide-untrusted">
-                <input type="checkbox" id="hide-untrusted" name="hideUntrusted"> Скрывать комментарии вне сети доверия
-            </label>
             <div class="row filter-actions">
                 <button class="button primary" type="submit">Применить</button>
                 <button class="button secondary" id="reset-filters" type="button">Сбросить</button>
@@ -153,15 +163,19 @@
     <dialog id="relays" aria-labelledby="relays-title">
         <form method="dialog" class="dialog-close"><button class="quiet" aria-label="Закрыть">×</button></form>
         <h2 id="relays-title">Релеи</h2>
-        <p>Релеи хранят и раздают события. Чем их больше, тем сложнее цензурировать обсуждение.</p>
+        <p>Релей принимает, хранит и раздаёт события Nostr. «Ветка» подключается к серверам из списка «Мои релеи».</p>
+        <h3>Мои релеи</h3>
+        <p class="hint" id="relay-summary"></p>
         <ul class="relay-list" id="relay-list"></ul>
+        <h3>Свой релей</h3>
         <form id="relay-form" class="row">
-            <input class="wide" id="relay-url" name="url" placeholder="wss://relay.example" spellcheck="false">
-            <button class="button primary" type="submit">Добавить</button>
+            <input class="wide" id="relay-url" name="url" placeholder="wss://relay.example" aria-label="Адрес релея" spellcheck="false" required>
+            <button class="button primary" type="submit">Добавить по адресу</button>
         </form>
-        <div class="row filter-actions">
-            <button class="button secondary" type="button" id="reset-relays">Вернуть стандартные</button>
-        </div>
+        <h3>Каталог публичных релеев</h3>
+        <label for="relay-search">Поиск по названию или адресу</label>
+        <input class="wide" id="relay-search" type="search" autocomplete="off" spellcheck="false">
+        <ul class="relay-list" id="relay-catalog"></ul>
     </dialog>
 
     <dialog id="trust" aria-labelledby="trust-title">
